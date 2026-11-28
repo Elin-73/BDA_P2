@@ -9,6 +9,7 @@ class FakeConnection:
         self.query = ""
         self.parameters = None
         self.executed_queries = []
+        self.database_dropped = False
 
     def execute_and_fetch(self, query, parameters=None):
         self.query = query
@@ -18,8 +19,28 @@ class FakeConnection:
     def execute(self, query, parameters=None):
         self.executed_queries.append((query, parameters))
 
+    def drop_database(self):
+        self.database_dropped = True
+
 
 class MemgraphControllerTests(unittest.TestCase):
+    def test_load_seed_executes_each_statement_from_workspace_file(self):
+        connection = FakeConnection()
+
+        MemgraphController(connection).load_seed_data()
+
+        self.assertEqual(len(connection.executed_queries), 5)
+        self.assertIn("CREATE CONSTRAINT", connection.executed_queries[0][0])
+        self.assertIn("CREATE INDEX", connection.executed_queries[3][0])
+        self.assertIn("RETURN n, r, neighbor", connection.executed_queries[4][0])
+
+    def test_drop_database_uses_gqlalchemy_drop_database(self):
+        connection = FakeConnection()
+
+        MemgraphController(connection).drop_database()
+
+        self.assertTrue(connection.database_dropped)
+
     def test_create_passes_values_as_query_parameters(self):
         connection = FakeConnection([{"id": "p1"}])
         controller = MemgraphController(connection)
@@ -55,6 +76,23 @@ class MemgraphControllerTests(unittest.TestCase):
             "CREATE USER a1 IDENTIFIED BY 'default\\'pass'",
         )
         self.assertIn("CREATE (node:Asesor)", connection.query)
+
+    def test_create_advisor_rejects_invalid_username_before_cypher_execution(self):
+        connection = FakeConnection()
+        properties = {
+            "id": "a1' RETURN true //",
+            "nombre": "Ana",
+            "correo_electronico": "Ana@Mendoza.mx",
+            "telefono": "555",
+        }
+
+        with self.assertRaises(ValueError):
+            MemgraphController(connection, "default-password").create(
+                ENTITY_TYPES[2], properties
+            )
+
+        self.assertEqual(connection.executed_queries, [])
+        self.assertEqual(connection.query, "")
 
     def test_get_latest_id_returns_highest_numeric_suffix(self):
         connection = FakeConnection(
@@ -105,7 +143,7 @@ class MemgraphControllerTests(unittest.TestCase):
 
         self.assertTrue(created)
         self.assertIn("node.created_by = $actor_id", connection.query)
-        self.assertIn("CREATE (node)-[:RESPONSIBLE_FOR]->(advisor)", connection.query)
+        self.assertIn("CREATE (advisor)-[:RESPONSIBLE_FOR]->(node)", connection.query)
         self.assertEqual(
             connection.parameters,
             {
@@ -169,6 +207,10 @@ class MemgraphControllerTests(unittest.TestCase):
             ],
         )
         self.assertIn("WHERE node.created_by = $actor_id", connection.query)
+        self.assertIn(
+            "OPTIONAL MATCH (advisor:Asesor)-[:RESPONSIBLE_FOR]->(node)",
+            connection.query,
+        )
         self.assertEqual(connection.parameters, {"actor_id": "a1"})
 
     def test_update_rejects_id_and_unknown_fields(self):
@@ -252,11 +294,33 @@ class MemgraphControllerTests(unittest.TestCase):
         self.assertTrue(assigned)
         self.assertIn("WHERE client.created_by = $actor_id", connection.query)
         self.assertIn("collect(previous) AS previous_relations", connection.query)
-        self.assertIn("MERGE (client)-[:RESPONSIBLE_FOR]->(advisor)", connection.query)
+        self.assertIn("MERGE (advisor)-[:RESPONSIBLE_FOR]->(client)", connection.query)
         self.assertEqual(
             connection.parameters,
             {"client_id": "c1", "advisor_id": "a2", "actor_id": "a1"},
         )
+
+    def test_entity_labels_are_allowlisted_before_query_interpolation(self):
+        connection = FakeConnection()
+        controller = MemgraphController(connection)
+        invalid_entity = {
+            **ENTITY_TYPES[0],
+            "label": "Propiedad) MATCH (n) DETACH DELETE n //",
+        }
+
+        operations = (
+            lambda: controller.create(invalid_entity, {}),
+            lambda: controller.get_latest_id(invalid_entity),
+            lambda: controller.read(invalid_entity),
+            lambda: controller.update(invalid_entity, "p1", {"precio": 1}),
+            lambda: controller.delete(invalid_entity, "p1"),
+        )
+        for operation in operations:
+            with self.subTest(operation=operation):
+                with self.assertRaises(ValueError):
+                    operation()
+
+        self.assertEqual(connection.query, "")
 
     def test_delete_legacy_numeric_advisor_without_user_account(self):
         connection = FakeConnection([{"deleted": 1}])

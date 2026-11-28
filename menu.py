@@ -13,10 +13,12 @@ class ConsoleMenu:
         operations,
         boss_password=None,
         authenticate_advisor=None,
+        database_target="Memgraph",
     ):
         self._operations = operations
         self._boss_password = boss_password
         self._authenticate_advisor = authenticate_advisor
+        self._database_target = database_target
         #El menú de consola se inicia como objeto con estos parámetros.
     def run(self):
         print("¡Bienvenido al portal de la Inmobiliaria Mendoza!")
@@ -82,8 +84,8 @@ class ConsoleMenu:
     def _change_advisor_password(self, advisor_id):
         new_password = getpass.getpass("Nueva contraseña: ")
         confirmation = getpass.getpass("Confirme la nueva contraseña: ")
-        if not new_password or not new_password.isalnum():
-            print("La contraseña debe contener caracteres alfanuméricos.")
+        if not new_password or not new_password.replace("_", "").isalnum():
+            print("La contraseña debe contener letras, números o guiones bajos.")
             return
         if new_password != confirmation:
             print("Las contraseñas no coinciden.")
@@ -98,6 +100,8 @@ class ConsoleMenu:
             print("2. Clientes")
             print("3. Propiedades")
             print("4. Relaciones")
+            print("5. Cargar seed de ejemplo")
+            print("6. Vaciar todos los datos")
             print("0. Cerrar sesión")
             choice = input("Opción: ").strip()
             if choice == "0":
@@ -110,5 +114,30 @@ class ConsoleMenu:
                 PropertiesMenu(self._operations).run()
             elif choice == "4":
                 RelationsMenu(self._operations).run()
+            elif choice == "5":
+                self._operations.load_seed_data()
+                print("Datos de ejemplo cargados correctamente.")
+            elif choice == "6":
+                self._drop_database()
             else:
                 print("Opción inválida. Intente de nuevo.")
+
+    def _drop_database(self):
+        print(
+            "Esto eliminará todos los nodos y relaciones; "
+            "las restricciones y los índices se conservarán."
+        )
+        confirmations = (
+            (
+                f"Escriba {self._database_target} para confirmar el destino: ",
+                self._database_target,
+            ),
+            ("Escriba DROP para confirmar el borrado: ", "DROP"),
+            ("Confirmación final; escriba YES: ", "YES"),
+        )
+        for prompt, expected in confirmations:
+            if input(prompt).strip() != expected:
+                print("Operación cancelada.")
+                return
+        self._operations.drop_database()
+        print("Se eliminaron todos los nodos y relaciones.")

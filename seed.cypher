@@ -1,6 +1,12 @@
 // Paste this query into Memgraph Lab to add a sample Mendoza real-estate graph.
 // It upserts 3 advisors, 6 properties, 6 clients, and their relationships.
 // Each client has one creator/responsible advisor and may like several properties.
+// Run these constraints once in an empty/new database before importing the sample data.
+CREATE CONSTRAINT ON (p:Propiedad) ASSERT p.id IS UNIQUE;
+CREATE CONSTRAINT ON (a:Asesor) ASSERT a.id IS UNIQUE;
+CREATE CONSTRAINT ON (c:Cliente) ASSERT c.id IS UNIQUE;
+CREATE INDEX ON :Cliente(created_by);
+
 MERGE (a1:Asesor {id: "a9001"})
 SET a1.nombre = "Ana", a1.correo_electronico = "Ana@Mendoza.mx", a1.telefono = "5551009001"
 MERGE (a2:Asesor {id: "a9002"})
@@ -27,31 +33,36 @@ MERGE (a3)-[:ASSIGNED_TO]->(p5)
 MERGE (a3)-[:ASSIGNED_TO]->(p6)
 MERGE (c1:Cliente {id: "c9001"})
 SET c1.nombre = "Sofia Luna", c1.correo_electronico = "sofia@example.mx", c1.telefono = "5552009001", c1.created_by = a1.id
-MERGE (c1)-[:RESPONSIBLE_FOR]->(a1)
+MERGE (a1)-[:RESPONSIBLE_FOR]->(c1)
 MERGE (c1)-[:INTERESTED_IN]->(p1)
 MERGE (c1)-[:INTERESTED_IN]->(p2)
 MERGE (c2:Cliente {id: "c9002"})
 SET c2.nombre = "Diego Cruz", c2.correo_electronico = "diego@example.mx", c2.telefono = "5552009002", c2.created_by = a1.id
-MERGE (c2)-[:RESPONSIBLE_FOR]->(a1)
+MERGE (a1)-[:RESPONSIBLE_FOR]->(c2)
 MERGE (c2)-[:INTERESTED_IN]->(p2)
 MERGE (c2)-[:INTERESTED_IN]->(p6)
 MERGE (c3:Cliente {id: "c9003"})
 SET c3.nombre = "Elena Paz", c3.correo_electronico = "elena@example.mx", c3.telefono = "5552009003", c3.created_by = a2.id
-MERGE (c3)-[:RESPONSIBLE_FOR]->(a2)
+MERGE (a2)-[:RESPONSIBLE_FOR]->(c3)
 MERGE (c3)-[:INTERESTED_IN]->(p3)
 MERGE (c3)-[:INTERESTED_IN]->(p4)
 MERGE (c4:Cliente {id: "c9004"})
 SET c4.nombre = "Pablo Rey", c4.correo_electronico = "pablo@example.mx", c4.telefono = "5552009004", c4.created_by = a2.id
-MERGE (c4)-[:RESPONSIBLE_FOR]->(a2)
+MERGE (a2)-[:RESPONSIBLE_FOR]->(c4)
 MERGE (c4)-[:INTERESTED_IN]->(p4)
 MERGE (c4)-[:INTERESTED_IN]->(p5)
 MERGE (c5:Cliente {id: "c9005"})
 SET c5.nombre = "Lucia Mar", c5.correo_electronico = "lucia@example.mx", c5.telefono = "5552009005", c5.created_by = a3.id
-MERGE (c5)-[:RESPONSIBLE_FOR]->(a3)
+MERGE (a3)-[:RESPONSIBLE_FOR]->(c5)
 MERGE (c5)-[:INTERESTED_IN]->(p5)
 MERGE (c5)-[:INTERESTED_IN]->(p6)
 MERGE (c6:Cliente {id: "c9006"})
 SET c6.nombre = "Tomas Rios", c6.correo_electronico = "tomas@example.mx", c6.telefono = "5552009006", c6.created_by = a3.id
-MERGE (c6)-[:RESPONSIBLE_FOR]->(a3)
+MERGE (a3)-[:RESPONSIBLE_FOR]->(c6)
 MERGE (c6)-[:INTERESTED_IN]->(p1)
 MERGE (c6)-[:INTERESTED_IN]->(p5)
+
+// Run this query in Memgraph Lab to visualize individual nodes and their relationships.
+MATCH (n)
+OPTIONAL MATCH (n)-[r]-(neighbor)
+RETURN n, r, neighbor;

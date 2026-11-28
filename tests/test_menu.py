@@ -46,6 +46,69 @@ class ConsoleMenuTests(unittest.TestCase):
         operations.read.assert_not_called()
         operations.create.assert_not_called()
 
+    @patch("builtins.input", side_effect=["2", "5", "0", "0"])
+    @patch("menu.getpass.getpass", return_value="secret")
+    @patch("builtins.print")
+    def test_boss_can_load_seed_from_boss_menu(self, _print, _password, _input):
+        operations = Mock()
+
+        ConsoleMenu(operations, boss_password="secret").run()
+
+        operations.load_seed_data.assert_called_once_with()
+
+    @patch(
+        "builtins.input",
+        side_effect=["2", "6", "memgraph.example:7687", "DROP", "YES", "0", "0"],
+    )
+    @patch("menu.getpass.getpass", return_value="secret")
+    @patch("builtins.print")
+    def test_boss_must_pass_all_three_drop_confirmations(
+        self, _print, _password, _input
+    ):
+        operations = Mock()
+
+        ConsoleMenu(
+            operations,
+            boss_password="secret",
+            database_target="memgraph.example:7687",
+        ).run()
+
+        operations.drop_database.assert_called_once_with()
+
+    def test_drop_is_cancelled_when_any_confirmation_does_not_match(self):
+        inputs_by_failed_check = (
+            ["2", "6", "wrong-target", "0", "0"],
+            ["2", "6", "Memgraph", "wrong", "0", "0"],
+            ["2", "6", "Memgraph", "DROP", "wrong", "0", "0"],
+        )
+        for inputs in inputs_by_failed_check:
+            with self.subTest(inputs=inputs):
+                operations = Mock()
+                with (
+                    patch("builtins.input", side_effect=inputs),
+                    patch("menu.getpass.getpass", return_value="secret"),
+                    patch("builtins.print"),
+                ):
+                    ConsoleMenu(operations, boss_password="secret").run()
+                operations.drop_database.assert_not_called()
+
+    @patch("builtins.input", side_effect=["1", "a1", "5", "6", "0", "0"])
+    @patch("menu.getpass.getpass", return_value="secret")
+    @patch("builtins.print")
+    def test_advisor_cannot_access_boss_database_actions(
+        self, _print, _password, _input
+    ):
+        operations = Mock()
+        operations.get_advisor.return_value = {"id": "a1", "nombre": "Ana"}
+
+        ConsoleMenu(
+            operations,
+            authenticate_advisor=lambda _identifier, _password: True,
+        ).run()
+
+        operations.load_seed_data.assert_not_called()
+        operations.drop_database.assert_not_called()
+
     @patch("builtins.input", side_effect=["1", "a1", "0", "0"])
     @patch("menu.getpass.getpass", return_value="wrong")
     @patch("builtins.print")
@@ -127,7 +190,7 @@ class ConsoleMenuTests(unittest.TestCase):
         )
 
     @patch("builtins.input", side_effect=["1", "a1", "4", "0", "0"])
-    @patch("menu.getpass.getpass", side_effect=["current", "new-password", "new-password"])
+    @patch("menu.getpass.getpass", side_effect=["current", "new_password", "new_password"])
     @patch("builtins.print")
     def test_advisor_can_change_own_password(self, _print, _password, _input):
         operations = Mock()
@@ -139,7 +202,7 @@ class ConsoleMenuTests(unittest.TestCase):
         ).run()
 
         operations.change_advisor_password.assert_called_once_with(
-            "a1", "new-password"
+            "a1", "new_password"
         )
 
 

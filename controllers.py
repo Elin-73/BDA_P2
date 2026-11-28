@@ -1,6 +1,7 @@
 import heapq
 import math
 import re
+from pathlib import Path
 
 
 ENTITY_TYPES = [
@@ -63,10 +64,59 @@ ENTITY_TYPES = [
 CLIENT_BOSS_CREATOR = "boss"
 
 
+def _find_shortest_path(start_id, end_id, edges):
+    adjacency = {}
+    for source_id, target_id, distance in edges:
+        if distance is None or not math.isfinite(distance) or distance < 0:
+            raise ValueError("Las relaciones deben tener una distancia válida.")
+        adjacency.setdefault(source_id, []).append((target_id, distance))
+        adjacency.setdefault(target_id, []).append((source_id, distance))
+
+    distances = {start_id: 0}
+    previous = {}
+    queue = [(0, start_id)]
+    while queue:
+        current_distance, current_id = heapq.heappop(queue)
+        if current_distance != distances[current_id]:
+            continue
+        if current_id == end_id:
+            break
+        for neighbor_id, edge_distance in adjacency.get(current_id, []):
+            candidate_distance = current_distance + edge_distance
+            if candidate_distance < distances.get(neighbor_id, float("inf")):
+                distances[neighbor_id] = candidate_distance
+                previous[neighbor_id] = current_id
+                heapq.heappush(queue, (candidate_distance, neighbor_id))
+
+    if end_id not in distances:
+        return None
+
+    path = [end_id]
+    while path[-1] != start_id:
+        path.append(previous[path[-1]])
+    path.reverse()
+    return {"properties": path, "distance": distances[end_id]}
+
+
 class MemgraphController:
     def __init__(self, connection, advisor_default_password=None):
         self._connection = connection
         self._advisor_default_password = advisor_default_password
+
+    def load_seed_data(self):
+        seed_path = Path(__file__).with_name("seed.cypher")
+        statements = [
+            statement.strip()
+            for statement in seed_path.read_text(encoding="utf-8").split(";")
+            if statement.strip()
+        ]
+        if not statements:
+            raise RuntimeError(f"No se encontraron consultas en {seed_path}.")
+        for statement in statements:
+            self._connection.execute(statement)
+
+    def drop_database(self):
+        self._connection.drop_database()
 
     def create(
         self,
@@ -88,7 +138,7 @@ class MemgraphController:
                 query = (
                     "MATCH (advisor:Asesor {id: $responsible_advisor_id}) "
                     + query
-                    + "CREATE (node)-[:RESPONSIBLE_FOR]->(advisor) "
+                    + "CREATE (advisor)-[:RESPONSIBLE_FOR]->(node) "
                 )
                 parameters["responsible_advisor_id"] = responsible_advisor_id
             query += "RETURN node.id AS id"
@@ -127,6 +177,7 @@ class MemgraphController:
         ) is not None
 
     def get_latest_id(self, entity):
+        self._validate_entity(entity)
         query = f"MATCH (node:{entity['label']}) RETURN node.id AS id"
         identifiers = self._connection.execute_and_fetch(query)
         prefix = entity["id_prefix"]
@@ -138,6 +189,7 @@ class MemgraphController:
         return max(suffixes, default=None)
 
     def read(self, entity, advisor_id=None, actor_id=None):
+        self._validate_entity(entity)
         if entity["label"] == "Propiedad" and advisor_id is not None:
             query = (
                 "MATCH (advisor:Asesor {id: $advisor_id})"
@@ -161,7 +213,7 @@ class MemgraphController:
             query = (
                 "MATCH (node:Cliente) "
                 + owner_filter
-                + "OPTIONAL MATCH (node)-[:RESPONSIBLE_FOR]->(advisor:Asesor) "
+                + "OPTIONAL MATCH (advisor:Asesor)-[:RESPONSIBLE_FOR]->(node) "
                 "RETURN properties(node) AS properties, "
                 "advisor.id AS advisor_id, advisor.nombre AS advisor_nombre "
                 "ORDER BY node.id"
@@ -203,6 +255,7 @@ class MemgraphController:
         return dict(record["properties"]) if record is not None else None
 
     def update(self, entity, identifier, updates, advisor_id=None, actor_id=None):
+        self._validate_entity(entity)
         allowed_fields = {
             field["name"] for field in entity["fields"] if field["name"] != "id"
         }
@@ -241,6 +294,7 @@ class MemgraphController:
         return dict(record["properties"]) if record is not None else None
 
     def delete(self, entity, identifier, actor_id=None):
+        self._validate_entity(entity)
         advisor_username = (
             self._advisor_username(identifier)
             if entity["label"] == "Asesor"
@@ -280,10 +334,10 @@ class MemgraphController:
             query += "WHERE client.created_by = $actor_id "
             parameters["actor_id"] = actor_id
         query += (
-            "OPTIONAL MATCH (client)-[previous:RESPONSIBLE_FOR]->(:Asesor) "
+            "OPTIONAL MATCH (:Asesor)-[previous:RESPONSIBLE_FOR]->(client) "
             "WITH client, advisor, collect(previous) AS previous_relations "
             "FOREACH (previous IN previous_relations | DELETE previous) "
-            "MERGE (client)-[:RESPONSIBLE_FOR]->(advisor) "
+            "MERGE (advisor)-[:RESPONSIBLE_FOR]->(client) "
             "RETURN client.id AS id"
         )
         record = next(
@@ -396,45 +450,23 @@ class MemgraphController:
             "r.distance AS distance"
         )
         records = self._connection.execute_and_fetch(query)
-        adjacency = {}
-        for record in records:
-            source_id = record["source_id"]
-            target_id = record["target_id"]
-            distance = record["distance"]
-            if distance is None or not math.isfinite(distance) or distance < 0:
-                raise ValueError("Las relaciones deben tener una distancia válida.")
-            adjacency.setdefault(source_id, []).append((target_id, distance))
-            adjacency.setdefault(target_id, []).append((source_id, distance))
-
-        distances = {start_id: 0}
-        previous = {}
-        queue = [(0, start_id)]
-        while queue:
-            current_distance, current_id = heapq.heappop(queue)
-            if current_distance != distances[current_id]:
-                continue
-            if current_id == end_id:
-                break
-            for neighbor_id, edge_distance in adjacency.get(current_id, []):
-                candidate_distance = current_distance + edge_distance
-                if candidate_distance < distances.get(neighbor_id, float("inf")):
-                    distances[neighbor_id] = candidate_distance
-                    previous[neighbor_id] = current_id
-                    heapq.heappush(queue, (candidate_distance, neighbor_id))
-
-        if end_id not in distances:
-            return None
-
-        path = [end_id]
-        while path[-1] != start_id:
-            path.append(previous[path[-1]])
-        path.reverse()
-        return {"properties": path, "distance": distances[end_id]}
+        edges = (
+            (record["source_id"], record["target_id"], record["distance"])
+            for record in records
+        )
+        return _find_shortest_path(start_id, end_id, edges)
 
     @staticmethod
     def _validate_properties(entity, properties):
+        MemgraphController._validate_entity(entity)
         expected_fields = {field["name"] for field in entity["fields"]}
         if properties.keys() != expected_fields:
             raise ValueError(
                 f"Los campos para {entity['singular']} no coinciden con el modelo."
             )
+
+    @staticmethod
+    def _validate_entity(entity):
+        valid_labels = {entity_type["label"] for entity_type in ENTITY_TYPES}
+        if not isinstance(entity, dict) or entity.get("label") not in valid_labels:
+            raise ValueError("El tipo de entidad no es válido.")
