@@ -83,6 +83,18 @@ class PostgresControllerTests(unittest.TestCase):
         self.assertNotIn(properties["direccion"], query)
         self.assertIn(properties["direccion"], parameters)
 
+    def test_create_rejects_invalid_entity_and_fields_before_database_access(self):
+        connection = FakeConnection()
+        controller = PostgresController(connection)
+        invalid_entity = {**ENTITY_TYPES[0], "label": "Unknown"}
+
+        with self.assertRaises(ValueError):
+            controller.create(invalid_entity, {})
+        with self.assertRaises(ValueError):
+            controller.create(ENTITY_TYPES[0], {"id": "p1"})
+
+        self.assertEqual(connection.executed_queries, [])
+
     def test_new_advisor_password_is_hashed(self):
         connection = FakeConnection([([("a1",)], ["id"])])
         password = "initial-password"

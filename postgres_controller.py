@@ -4,11 +4,12 @@ import math
 import re
 import secrets
 
-from controllers import (
+from controller_common import (
     CLIENT_BOSS_CREATOR,
     ENTITY_TYPES,
-    MemgraphController,
-    _find_shortest_path,
+    find_shortest_path,
+    validate_entity,
+    validate_properties,
 )
 
 
@@ -518,15 +519,15 @@ class PostgresController:
                     """
                 )
                 edges = cursor.fetchall()
-        return _find_shortest_path(start_id, end_id, edges)
+        return find_shortest_path(start_id, end_id, edges)
 
     @staticmethod
     def _validate_properties(entity, properties):
-        MemgraphController._validate_properties(entity, properties)
+        validate_properties(entity, properties)
 
     @staticmethod
     def _validate_entity(entity):
-        MemgraphController._validate_entity(entity)
+        validate_entity(entity)
 
     @staticmethod
     def _quote(identifier):

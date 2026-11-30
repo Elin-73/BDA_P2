@@ -209,8 +209,9 @@ intereses se incluyen en el grafo de ejemplo de `seed.cypher`.
 
 ## Configuración y ejecución
 
-Requisitos: Python 3.14, [uv](https://docs.astral.sh/uv/) y una instancia
-accesible por red del backend seleccionado.
+Para ejecución local: Python 3.14, [uv](https://docs.astral.sh/uv/) y una
+instancia accesible por red del backend seleccionado. Para ejecución con Docker,
+consulta la sección Docker.
 
 1. Copia `.env.example` a `.env`. Al iniciar, elige Memgraph o PostgreSQL en el
    menú de selección de base de datos, antes del menú de rol.
@@ -239,6 +240,39 @@ ejecuta `seed.cypher`; PostgreSQL inserta el mismo conjunto de entidades y
 relaciones de forma idempotente. El ejemplo contiene 15 entidades: 3 asesores,
 6 propiedades y 6 clientes.
 
+## Docker
+
+Requisito: Docker Desktop o Docker Engine con Docker Compose v2. La imagen
+incluye Python y las dependencias; no instala ni incluye credenciales. Para
+conectar con Aiven o Memgraph, crea `.env` desde `.env.example`, configura los
+valores necesarios y ejecuta:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+docker compose run --rm app
+```
+
+Para probar la aplicación completamente en local, sin conectarse a un servicio
+remoto, ejecuta el perfil `local`. Este inicia PostgreSQL en un contenedor y
+configura la aplicación para usarlo:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+docker compose --profile local run --rm app-local
+```
+
+El perfil local persiste sus datos en un volumen Docker. Para borrar ese entorno
+y sus datos de prueba, ejecuta `docker compose --profile local down -v`; para
+detenerlo sin borrar los datos, usa `docker compose --profile local down`.
+Las credenciales de PostgreSQL definidas para este perfil son solo para la red
+local de Docker; no las reutilices en un servicio externo.
+
+Las pruebas unitarias también se pueden ejecutar dentro de la imagen:
+
+```powershell
+docker compose run --rm --no-deps app python -m unittest discover -s tests -v
+```
+
 Para vaciar los datos, el jefe puede elegir `6. Vaciar todos los datos`. La
 operación conserva el esquema y requiere tres confirmaciones exactas: el destino
 configurado, `DROP` y `YES`.
@@ -257,7 +291,8 @@ RETURN n, r, neighbor
 - `main.py`: carga `.env`, selecciona el backend y configura la autenticación.
 - `menu.py` y `menu_*.py`: menús de entrada y separación por entidad/relaciones.
 - `menu_common.py`: flujos comunes CRUD, permisos de interfaz y navegación.
-- `controllers.py`: operaciones del controlador Memgraph y validación compartida.
+- `controllers.py`: operaciones del controlador Memgraph.
+- `controller_common.py`: modelos, validación y lógica de rutas compartidos sin dependencia del backend.
 - `postgres_controller.py`: esquema SQL, operaciones PostgreSQL y autenticación de asesores.
 - `seed.cypher`: restricciones, índice y conjunto de datos inicial de ejemplo.
 - `tests/`: pruebas unitarias de menús, controladores y arranque.

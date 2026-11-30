@@ -1,0 +1,40 @@
+services:
+  app:
+    build: .
+    image: bda-p2:local
+    env_file:
+      - .env
+    stdin_open: true
+    tty: true
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["local"]
+    environment:
+      POSTGRES_DB: bda_p2
+      POSTGRES_USER: bda_p2
+      POSTGRES_PASSWORD: local-only-password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bda_p2 -d bda_p2"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - local_postgres_data:/var/lib/postgresql/data
+
+  app-local:
+    build: .
+    image: bda-p2:local
+    profiles: ["local"]
+    env_file:
+      - .env
+    environment:
+      POSTGRES_URL: postgresql://bda_p2:local-only-password@postgres:5432/bda_p2?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    stdin_open: true
+    tty: true
+
+volumes:
+  local_postgres_data:
