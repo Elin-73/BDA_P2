@@ -71,6 +71,88 @@ foráneas y tablas de unión. La búsqueda de ruta de distancia mínima usa
 Dijkstra en Python en ambos casos. En PostgreSQL, las contraseñas de asesores se
 guardan como hashes PBKDF2; Memgraph continúa usando sus cuentas de usuario.
 
+## Modelo relacional de PostgreSQL
+
+El backend PostgreSQL utiliza tablas normalizadas. La aplicación crea el esquema
+automáticamente al iniciar y conserva los datos existentes al iniciar de nuevo.
+El diagrama publicado en Aiven debe interpretarse así:
+
+| Tabla | Propósito | Columnas principales |
+| --- | --- | --- |
+| `asesores` | Perfiles y acceso de asesores | `id`, `nombre`, `correo_electronico`, `telefono`, `password_hash` |
+| `propiedades` | Propiedades inmobiliarias | `id`, `direccion`, `precio`, `habitaciones`, `baños`, `metros_cuadrados` |
+| `clientes` | Clientes y su creador/asesor responsable | `id`, `nombre`, `correo_electronico`, `telefono`, `created_by`, `responsible_advisor_id` |
+| `property_assignments` | Relación asesor → propiedad | `advisor_id`, `property_id` |
+| `property_distances` | Distancia no dirigida entre propiedades | `property_id_1`, `property_id_2`, `distance` |
+| `client_interests` | Relación cliente → propiedad de interés | `client_id`, `property_id` |
+
+Las claves primarias son `id` en las tres tablas de entidades. Las columnas
+`responsible_advisor_id`, `advisor_id`, `property_id`, `client_id` y las otras
+referencias usan claves foráneas: al eliminar una entidad, PostgreSQL elimina o
+desvincula automáticamente las filas relacionadas según su definición.
+`property_distances` exige que `property_id_1 < property_id_2` y almacena cada
+distancia una sola vez, evitando duplicar la misma conexión en sentidos opuestos.
+La tabla `clientes` guarda `responsible_advisor_id` y `created_by` por separado:
+el primero representa al asesor actual responsable y el segundo identifica al
+asesor que creó el cliente. Las tablas `property_assignments`,
+`property_distances` y `client_interests` son tablas de unión y no forman parte
+del conjunto de entidades CRUD; representan sus relaciones.
+
+Al iniciar, `PostgresController.initialize_schema()` ejecuta
+`CREATE TABLE IF NOT EXISTS`, índices y restricciones en la base configurada.
+La opción `5. Cargar seed de ejemplo` añade o actualiza 3 asesores, 6
+propiedades y 6 clientes, además de sus asignaciones e intereses. Es idempotente:
+puede ejecutarse varias veces sin duplicar las relaciones. Las contraseñas nuevas
+de asesores se generan con PBKDF2 y una sal aleatoria; nunca se guardan como
+texto plano.
+
+### Configuración de PostgreSQL en Aiven
+
+1. Crea un servicio PostgreSQL administrado en Aiven y espera a que esté en
+   ejecución.
+2. En la consola de Aiven, abre el servicio y copia los datos de conexión
+   proporcionados: host, puerto, base de datos, usuario y contraseña.
+3. Construye `POSTGRES_URL` en el archivo `.env` con este formato:
+
+```text
+postgresql://USUARIO:CONTRASENA@HOST:PUERTO/BASE_DE_DATOS?sslmode=require
+```
+
+Por ejemplo:
+
+```text
+POSTGRES_URL='postgresql://avnadmin:tu_contrasena@pg-example.aivencloud.com:24960/defaultdb?sslmode=require'
+```
+
+En Aiven, `avnadmin` suele ser el usuario proporcionado por el servicio,
+`defaultdb` suele ser la base inicial y el puerto es el específico del servicio.
+Usa los valores reales de tu consola; no copies el usuario, contraseña, host o
+puerto de ejemplo. Mantén `sslmode=require` para exigir una conexión TLS.
+
+Si el usuario o la contraseña contienen caracteres reservados en una URL, como
+`@`, `:`, `/`, `#`, `?` o `%`, debes codificarlos con URL encoding. Por ejemplo,
+una contraseña `a@b:c` debe escribirse como `a%40b%3Ac`. También puedes volver a
+copiar la URI de conexión desde Aiven y confirmar que el esquema contiene
+`?sslmode=require`.
+
+Después de configurar el archivo `.env`, inicia la aplicación y selecciona
+`postgres` en el selector de backend. La aplicación se conectará a la base
+definida por `POSTGRES_URL`, comprobará el esquema y la inicializará si todavía
+no existe. Desde Aiven, puedes ver las tablas creadas en el Explorador de bases
+de datos o ejecutar consultas en el editor SQL. Por ejemplo:
+
+```sql
+SELECT * FROM asesores;
+SELECT * FROM propiedades;
+SELECT * FROM property_assignments;
+SELECT * FROM property_distances;
+SELECT * FROM client_interests;
+```
+
+`POSTGRES_URL` debe apuntar a una sola base; cambiar de Memgraph a PostgreSQL no
+migra ni sincroniza los datos. Para probar PostgreSQL sin una cuenta externa,
+usa el perfil Docker `local`, descrito abajo.
+
 ## Catálogo de operaciones y consultas
 
 Los siguientes patrones corresponden a `MemgraphController` y describen las
@@ -285,6 +367,48 @@ MATCH (n)
 OPTIONAL MATCH (n)-[r]-(neighbor)
 RETURN n, r, neighbor
 ```
+
+## Filosofía y principios seguidos
+
+Este proyecto prioriza una arquitectura clara y reproducible:
+
+- **Separación por responsabilidades:** los menús gestionan interacción,
+  `main.py` configura el backend y cada controlador encapsula el acceso a datos.
+- **Compatibilidad entre modelos:** Memgraph y PostgreSQL mantienen el mismo
+  conjunto de operaciones, entidades y reglas de permisos.
+- **Validación antes de persistir:** las entradas se validan y las operaciones
+  SQL y Cypher usan parámetros en lugar de concatenar valores.
+- **Seguridad práctica:** las credenciales permanecen en el archivo `.env`, las
+  conexiones remotas exigen TLS cuando corresponde y las contraseñas de asesores
+  PostgreSQL se almacenan con PBKDF2 y una sal aleatoria.
+- **Esquemas explícitos y datos trazables:** las entidades usan identificadores
+  visibles y las relaciones se representan mediante aristas o tablas de unión
+  según el backend.
+- **Operaciones reproducibles e idempotentes:** el seed puede ejecutarse varias
+  veces sin duplicar datos y los contenedores permiten probar PostgreSQL sin
+  afectar la configuración externa.
+- **Documentación basada en el código:** las instrucciones describen comandos,
+  variables y tablas que existen en el proyecto, evitando requerir una
+  configuración no implementada.
+
+Se prefirió una implementación directa y didáctica sobre abstracciones innecesarias,
+de modo que el flujo de consola, las consultas y las diferencias entre grafos y
+tablas puedan revisarse y comprenderse en el contexto académico del proyecto.
+
+## Declaración de uso de inteligencia artificial
+
+Durante el desarrollo se utilizaron herramientas de inteligencia artificial como
+asistencia técnica para redactar y organizar documentación, revisar el código,
+proponer estructura y redactar pruebas o explicaciones. La implementación final,
+las decisiones técnicas y la revisión de los resultados fueron realizadas y
+validadas por las personas integrantes del proyecto.
+
+La IA no sustituyó la ejecución de pruebas ni la revisión humana. Antes de
+integrar cambios se verificó que el código, los comandos y las instrucciones
+documentados correspondieran al comportamiento real del repositorio. No se
+introdujeron credenciales reales ni datos sensibles en ejemplos o archivos de
+configuración; los valores mostrados son ficticios o deben reemplazarse por los
+datos propios de cada usuario.
 
 ## Estructura y pruebas
 
