@@ -25,6 +25,34 @@ entrada/salida y permisos de interfaz; los controladores aplican las mismas
 reglas de acceso usando Cypher en Memgraph o SQL parametrizado en PostgreSQL.
 El modelo relacional mantiene las asignaciones, intereses, asesor responsable y
 distancias en tablas de unión.
+Al iniciar, ambos backends rellenan el nombre de propiedades existentes que no
+lo tengan, usando su dirección como valor inicial.
+
+## Seguimiento CRM de clientes
+
+Cada cliente incluye `estado`, `notas` y `proximo_seguimiento`. Los estados
+disponibles son `Nuevo`, `Contactado`, `Calificado`, `Visita programada`,
+`Negociación`, `Ganado` y `Perdido`; un cliente nuevo comienza en `Nuevo`, con
+notas vacías y sin fecha de seguimiento. Los asesores pueden buscar por nombre,
+correo o teléfono, filtrar por estado y seguimientos vencidos o para hoy, y
+ordenar por nombre o fecha de seguimiento. También pueden consultar y gestionar
+clientes que crearon o que tienen asignados como responsables.
+
+## Transacciones y escrituras concurrentes
+
+Cada acción de escritura en PostgreSQL se ejecuta dentro de una transacción de
+la conexión. Las escrituras concurrentes sobre la misma fila se serializan con
+los bloqueos de fila de PostgreSQL, y las altas sin ID explícito reservan su ID
+en `entity_id_counters` dentro de la misma transacción que inserta el registro.
+Si una operación falla, PostgreSQL revierte tanto la reserva como los cambios
+de esa acción.
+
+En Memgraph, cada consulta Cypher de escritura es una transacción implícita:
+Memgraph confirma la consulta completa o revierte sus cambios. Los errores
+transitorios de conflicto se reintentan de forma acotada. Las operaciones de
+autenticación de cuentas de asesor usan la API de usuarios de Memgraph y no
+pueden participar en la misma transacción que la escritura del nodo; el resto
+de cada acción de grafo sí se ejecuta en una sola consulta de escritura.
 
 ## Modelo de grafo
 
@@ -41,9 +69,9 @@ flowchart LR
 
 | Etiqueta | Propiedades del nodo |
 | --- | --- |
-| `Propiedad` | `id` (string), `direccion` (string), `precio` (float), `habitaciones` (integer), `baños` (integer), `metros_cuadrados` (float) |
+| `Propiedad` | `id` (string), `nombre` (string), `direccion` (string), `precio` (float), `habitaciones` (integer), `baños` (integer), `metros_cuadrados` (float) |
 | `Asesor` | `id` (string), `nombre` (string), `correo_electronico` (string), `telefono` (string) |
-| `Cliente` | `id` (string), `nombre` (string), `correo_electronico` (string), `telefono` (string), `created_by` (ID del asesor creador o `boss`) |
+| `Cliente` | `id` (string), `nombre` (string), `correo_electronico` (string), `telefono` (string), `estado`, `notas`, `proximo_seguimiento`, `created_by` (ID del asesor creador o `boss`) |
 
 | Relación | Dirección y propiedades |
 | --- | --- |
@@ -80,8 +108,9 @@ El diagrama publicado en Aiven debe interpretarse así:
 | Tabla | Propósito | Columnas principales |
 | --- | --- | --- |
 | `asesores` | Perfiles y acceso de asesores | `id`, `nombre`, `correo_electronico`, `telefono`, `password_hash` |
-| `propiedades` | Propiedades inmobiliarias | `id`, `direccion`, `precio`, `habitaciones`, `baños`, `metros_cuadrados` |
-| `clientes` | Clientes y su creador/asesor responsable | `id`, `nombre`, `correo_electronico`, `telefono`, `created_by`, `responsible_advisor_id` |
+| `propiedades` | Propiedades inmobiliarias | `id`, `nombre`, `direccion`, `precio`, `habitaciones`, `baños`, `metros_cuadrados` |
+| `clientes` | Clientes, seguimiento CRM y creador/asesor responsable | `id`, `nombre`, `correo_electronico`, `telefono`, `estado`, `notas`, `proximo_seguimiento`, `created_by`, `responsible_advisor_id` |
+| `entity_id_counters` | Asignación transaccional de IDs numéricos | `entity`, `last_value` |
 | `property_assignments` | Relación asesor → propiedad | `advisor_id`, `property_id` |
 | `property_distances` | Distancia no dirigida entre propiedades | `property_id_1`, `property_id_2`, `distance` |
 | `client_interests` | Relación cliente → propiedad de interés | `client_id`, `property_id` |
@@ -100,6 +129,9 @@ del conjunto de entidades CRUD; representan sus relaciones.
 
 Al iniciar, `PostgresController.initialize_schema()` ejecuta
 `CREATE TABLE IF NOT EXISTS`, índices y restricciones en la base configurada.
+En bases existentes, también agrega `nombre` a las propiedades y lo inicializa
+con la dirección actual, y agrega los campos CRM a clientes con valores
+predeterminados compatibles con los registros existentes.
 La opción `5. Cargar seed de ejemplo` añade o actualiza 3 asesores, 6
 propiedades y 6 clientes, además de sus asignaciones e intereses. Es idempotente:
 puede ejecutarse varias veces sin duplicar las relaciones. Las contraseñas nuevas
@@ -163,11 +195,14 @@ consultas genéricas, la etiqueta se sustituye únicamente por `Propiedad`,
 
 ### CRUD de nodos
 
-**Create — crear una propiedad** (también se aplica a `Asesor` con su etiqueta):
+**Create — crear una propiedad** (también se aplica a `Asesor` con su etiqueta).
+Si no se proporciona un ID, el controlador lo genera dentro de la consulta de
+escritura:
 
 ```cypher
 CREATE (node:Propiedad)
-SET node += $properties
+SET node += $properties,
+    node.id = $id_prefix + 'g' + toString(id(node))
 RETURN node.id AS id
 ```
 
@@ -189,8 +224,9 @@ RETURN node.id AS id
 ```
 
 **Read — consultar nodos**; para clientes se agrega opcionalmente el asesor
-responsable. Este patrón muestra el filtro de propiedad que se aplica al leer
-como asesor (el jefe consulta sin ese filtro):
+responsable. El filtro permite que el asesor consulte tanto los clientes que
+creó como los que tiene asignados. El jefe consulta sin ese filtro; búsqueda,
+estado y vencimiento agregan sus condiciones al mismo `WHERE`:
 
 ```cypher
 MATCH (node:Propiedad)
@@ -200,8 +236,9 @@ ORDER BY node.id
 
 ```cypher
 MATCH (node:Cliente)
-WHERE node.created_by = $actor_id
 OPTIONAL MATCH (advisor:Asesor)-[:RESPONSIBLE_FOR]->(node)
+WITH node, advisor
+WHERE node.created_by = $actor_id OR advisor.id = $actor_id
 RETURN properties(node) AS properties, advisor.id AS advisor_id
 ORDER BY node.id
 ```
@@ -215,7 +252,7 @@ RETURN properties(node) AS properties
 ```
 
 **Delete — eliminar un nodo y sus relaciones incidentes**; para clientes el
-controlador añade el filtro de creador, salvo para el jefe:
+controlador permite al jefe, creador o asesor responsable eliminarlo:
 
 ```cypher
 MATCH (node:Propiedad {id: $id})
@@ -223,6 +260,11 @@ WITH collect(node) AS matches
 FOREACH (node IN matches | DETACH DELETE node)
 RETURN size(matches) AS deleted
 ```
+
+Las operaciones de escritura de un nodo o una relación se envían en una sola
+consulta Cypher para conservar su atomicidad. En PostgreSQL, cada método de
+escritura utiliza el contexto transaccional de la conexión; la actualización y
+la eliminación filtran por permisos y modifican la fila en una sola sentencia.
 
 ### Relaciones y consultas de grafo
 
@@ -288,6 +330,12 @@ entidades. El menú de asesor limita las operaciones a su perfil, propiedades
 asignadas y clientes que creó; el menú de relaciones permite asignar
 propiedades, establecer distancias, buscar por radio y calcular rutas. Los
 intereses se incluyen en el grafo de ejemplo de `seed.cypher`.
+
+Las opciones inválidas mantienen abierto el menú. Si un valor de formulario no
+es válido, se cancela esa acción y se vuelve al menú actual. Los errores
+recuperables de validación o de Memgraph/PostgreSQL explican la causa y también
+regresan al menú, sin mostrar trazas ni credenciales. Los errores de
+configuración al iniciar y los defectos inesperados del programa no se ocultan.
 
 ## Configuración y ejecución
 

@@ -1,11 +1,14 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from app_errors import RecoverableOperationError
 from controllers import ENTITY_TYPES
 from menu import ConsoleMenu
 from menu_asesores import ConsoleMenu as AdvisorsMenu
 from menu_clientes import ConsoleMenu as ClientsMenu
+from menu_errors import RECOVERABLE_BACKEND_ERRORS
 from menu_propiedades import ConsoleMenu as PropertiesMenu
+from menu_relaciones import ConsoleMenu as RelationsMenu
 
 
 class ConsoleMenuTests(unittest.TestCase):
@@ -55,6 +58,26 @@ class ConsoleMenuTests(unittest.TestCase):
         ConsoleMenu(operations, boss_password="secret").run()
 
         operations.load_seed_data.assert_called_once_with()
+
+    @patch("builtins.input", side_effect=["2", "5", "5", "0", "0"])
+    @patch("menu.getpass.getpass", return_value="secret")
+    @patch("builtins.print")
+    def test_seed_error_returns_to_boss_menu(self, print_mock, _password, _input):
+        operations = Mock()
+        operations.load_seed_data.side_effect = [
+            RecoverableOperationError("el seed no está disponible"),
+            None,
+        ]
+
+        ConsoleMenu(operations, boss_password="secret").run()
+
+        self.assertEqual(operations.load_seed_data.call_count, 2)
+        self.assertTrue(
+            any(
+                "el seed no está disponible" in call.args[0]
+                for call in print_mock.call_args_list
+            )
+        )
 
     @patch(
         "builtins.input",
@@ -135,9 +158,10 @@ class ConsoleMenuTests(unittest.TestCase):
 
     @patch("builtins.input", side_effect=["1", "Ana", "555", "0"])
     @patch("builtins.print")
-    def test_advisor_creation_generates_id_and_email(self, _print, _input):
+    def test_advisor_creation_generates_email_without_preallocating_id(
+        self, _print, _input
+    ):
         operations = Mock()
-        operations.get_latest_id.return_value = 2
         operations.create.return_value = True
 
         AdvisorsMenu(operations).run()
@@ -147,18 +171,21 @@ class ConsoleMenuTests(unittest.TestCase):
             {
                 "nombre": "Ana",
                 "telefono": "555",
-                "id": "a3",
                 "correo_electronico": "Ana@Mendoza.mx",
             },
         )
 
-    @patch("builtins.input", side_effect=["1", "Nora", "nora@example.mx", "555", "0"])
+    @patch(
+        "builtins.input",
+        side_effect=[
+            "1", "Nora", "nora@example.mx", "555", "", "", "", "0"
+        ],
+    )
     @patch("builtins.print")
     def test_advisor_client_creation_records_creator_and_assigns_self(
         self, _print, _input
     ):
         operations = Mock()
-        operations.get_latest_id.return_value = 1
         operations.create.return_value = True
 
         ClientsMenu(operations, "advisor", "a1").run()
@@ -169,11 +196,88 @@ class ConsoleMenuTests(unittest.TestCase):
                 "nombre": "Nora",
                 "correo_electronico": "nora@example.mx",
                 "telefono": "555",
-                "id": "c2",
+                "estado": "Nuevo",
+                "notas": "",
+                "proximo_seguimiento": None,
             },
             actor_id="a1",
             responsible_advisor_id="a1",
         )
+
+    @patch(
+        "builtins.input",
+        side_effect=["1", "Casa Cedro", "Calle 1", "100", "2", "1", "80", "0"],
+    )
+    @patch("builtins.print")
+    def test_property_creation_collects_name_without_preallocating_id(
+        self, _print, _input
+    ):
+        operations = Mock()
+        operations.create.return_value = True
+
+        PropertiesMenu(operations).run()
+
+        operations.create.assert_called_once_with(
+            ENTITY_TYPES[0],
+            {
+                "nombre": "Casa Cedro",
+                "direccion": "Calle 1",
+                "precio": 100.0,
+                "habitaciones": 2,
+                "baños": 1,
+                "metros_cuadrados": 80.0,
+            },
+        )
+
+    @patch(
+        "builtins.input",
+        side_effect=["1", "Casa Cedro", "Calle 1", "no-es-precio", "0"],
+    )
+    @patch("builtins.print")
+    def test_invalid_property_value_returns_to_menu_without_creating(
+        self, print_mock, _input
+    ):
+        operations = Mock()
+
+        PropertiesMenu(operations).run()
+
+        operations.create.assert_not_called()
+        self.assertTrue(
+            any("Precio" in call.args[0] for call in print_mock.call_args_list)
+        )
+
+    def test_backend_error_returns_to_entity_menu_and_explains_cause(self):
+        backend_error_types = RECOVERABLE_BACKEND_ERRORS
+        if not backend_error_types:
+            self.skipTest("No hay dependencias de backend instaladas para esta prueba.")
+        backend_error = backend_error_types[0]("restricción de unicidad")
+        operations = Mock()
+        operations.read.side_effect = [backend_error, []]
+
+        with (
+            patch("builtins.input", side_effect=["3", "3", "0"]),
+            patch("builtins.print") as print_mock,
+        ):
+            PropertiesMenu(operations).run()
+
+        self.assertEqual(operations.read.call_count, 2)
+        self.assertTrue(
+            any(
+                "restricción de unicidad" in call.args[0]
+                for call in print_mock.call_args_list
+            )
+        )
+
+    def test_unexpected_programming_error_is_not_silenced(self):
+        operations = Mock()
+        operations.read.side_effect = KeyError("fallo interno")
+
+        with (
+            patch("builtins.input", side_effect=["3"]),
+            patch("builtins.print"),
+            self.assertRaises(KeyError),
+        ):
+            PropertiesMenu(operations).run()
 
     @patch("builtins.input", side_effect=["5", "c1", "a2", "0"])
     @patch("builtins.print")
@@ -187,6 +291,43 @@ class ConsoleMenuTests(unittest.TestCase):
 
         operations.assign_client_to_advisor.assert_called_once_with(
             "c1", "a2", "a1"
+        )
+
+    @patch("builtins.input", side_effect=["1", "p1", "a1", "0"])
+    @patch("builtins.print")
+    def test_relation_error_returns_to_relations_menu(
+        self, print_mock, _input
+    ):
+        operations = Mock()
+        operations.assign_property_to_advisor.side_effect = ValueError(
+            "no existe la propiedad"
+        )
+
+        RelationsMenu(operations).run()
+
+        operations.assign_property_to_advisor.assert_called_once_with("p1", "a1")
+        self.assertTrue(
+            any(
+                "no existe la propiedad" in call.args[0]
+                for call in print_mock.call_args_list
+            )
+        )
+
+    @patch("builtins.input", side_effect=["6", "Ana", "Nuevo", "s", "1", "0"])
+    @patch("builtins.print")
+    def test_advisor_can_search_filter_and_sort_clients(self, _print, _input):
+        operations = Mock()
+        operations.read.return_value = [{"id": "c1", "nombre": "Ana"}]
+
+        ClientsMenu(operations, "advisor", "a1").run()
+
+        operations.read.assert_called_once_with(
+            ENTITY_TYPES[1],
+            actor_id="a1",
+            search="Ana",
+            status="Nuevo",
+            follow_up_due=True,
+            sort_by="name",
         )
 
     @patch("builtins.input", side_effect=["1", "a1", "4", "0", "0"])

@@ -5,6 +5,7 @@ from menu_asesores import ConsoleMenu as AdvisorsMenu
 from menu_clientes import ConsoleMenu as ClientsMenu
 from menu_propiedades import ConsoleMenu as PropertiesMenu
 from menu_relaciones import ConsoleMenu as RelationsMenu
+from menu_errors import run_menu_action
 #Existen 4 tipos de menus, aquí solo los importo como su propia variable
 
 class ConsoleMenu:
@@ -33,17 +34,20 @@ class ConsoleMenu:
                 print("Hasta luego.")
                 return
             if role == "1":
-                self._run_advisor_menu()
+                run_menu_action(self._run_advisor_menu)
             elif role == "2":
-                password = getpass.getpass("Contraseña: ")
-                if self._boss_password is not None and hmac.compare_digest(
-                    password, self._boss_password
-                ):
-                    self._run_boss_menu()
-                else:
-                    print("Contraseña incorrecta.")
+                run_menu_action(self._run_boss_login)
             else:
                 print("Opción inválida. Intente de nuevo.")
+
+    def _run_boss_login(self):
+        password = getpass.getpass("Contraseña: ")
+        if self._boss_password is not None and hmac.compare_digest(
+            password, self._boss_password
+        ):
+            self._run_boss_menu()
+        else:
+            print("Contraseña incorrecta.")
 
     def _run_advisor_menu(self):
         advisor_id = input("ID del asesor: ").strip()
@@ -71,13 +75,27 @@ class ConsoleMenu:
             if choice == "0":
                 return
             if choice == "1":
-                AdvisorsMenu(self._operations, "advisor", advisor_id).run()
+                run_menu_action(
+                    lambda: AdvisorsMenu(
+                        self._operations, "advisor", advisor_id
+                    ).run()
+                )
             elif choice == "2":
-                ClientsMenu(self._operations, "advisor", advisor_id).run()
+                run_menu_action(
+                    lambda: ClientsMenu(
+                        self._operations, "advisor", advisor_id
+                    ).run()
+                )
             elif choice == "3":
-                PropertiesMenu(self._operations, "advisor", advisor_id).run()
+                run_menu_action(
+                    lambda: PropertiesMenu(
+                        self._operations, "advisor", advisor_id
+                    ).run()
+                )
             elif choice == "4":
-                self._change_advisor_password(advisor_id)
+                run_menu_action(
+                    lambda: self._change_advisor_password(advisor_id)
+                )
             else:
                 print("Opción inválida. Intente de nuevo.")
 
@@ -107,20 +125,23 @@ class ConsoleMenu:
             if choice == "0":
                 return
             if choice == "1":
-                AdvisorsMenu(self._operations).run()
+                run_menu_action(lambda: AdvisorsMenu(self._operations).run())
             elif choice == "2":
-                ClientsMenu(self._operations).run()
+                run_menu_action(lambda: ClientsMenu(self._operations).run())
             elif choice == "3":
-                PropertiesMenu(self._operations).run()
+                run_menu_action(lambda: PropertiesMenu(self._operations).run())
             elif choice == "4":
-                RelationsMenu(self._operations).run()
+                run_menu_action(lambda: RelationsMenu(self._operations).run())
             elif choice == "5":
-                self._operations.load_seed_data()
-                print("Datos de ejemplo cargados correctamente.")
+                run_menu_action(self._load_seed_data)
             elif choice == "6":
-                self._drop_database()
+                run_menu_action(self._drop_database)
             else:
                 print("Opción inválida. Intente de nuevo.")
+
+    def _load_seed_data(self):
+        self._operations.load_seed_data()
+        print("Datos de ejemplo cargados correctamente.")
 
     def _drop_database(self):
         print(

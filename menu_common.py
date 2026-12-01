@@ -1,5 +1,8 @@
 import math
 
+from controller_common import CLIENT_STATUSES
+from menu_errors import run_menu_action
+
 
 class EntityMenu:
     def __init__(self, operations, entity, role, advisor_id=None):
@@ -28,6 +31,8 @@ class EntityMenu:
                     options.append("Eliminar")
                 if can_assign_client:
                     options.append("Asignar asesor responsable")
+                    if self._role == "advisor":
+                        options.append("Buscar, filtrar y ordenar")
             for index, option in enumerate(options, start=1):
                 print(f"{index}. {option}")
             print("0. Volver")
@@ -41,20 +46,19 @@ class EntityMenu:
 
             action = options[int(choice) - 1]
             if action == "Crear":
-                self._create()
+                run_menu_action(self._create)
             elif action in {"Actualizar", "Actualizar mi perfil"}:
-                self._update(is_advisor_profile)
+                run_menu_action(lambda: self._update(is_advisor_profile))
             elif action == "Consultar":
-                self._read()
+                run_menu_action(self._read)
             elif action == "Eliminar":
-                self._delete()
+                run_menu_action(self._delete)
             elif action == "Asignar asesor responsable":
-                self._assign_responsible_advisor()
+                run_menu_action(self._assign_responsible_advisor)
+            elif action == "Buscar, filtrar y ordenar":
+                run_menu_action(self._search_clients)
 
     def _create(self):
-        latest_id = self._operations.get_latest_id(self._entity)
-        # con entidad nos referimos a si es cliente, asesor o propiedad.
-        next_number = latest_id + 1 if latest_id is not None else 1
         properties = {}
         # propiedades es un diccionario en el cual almacenaremos los valores del ciclo siguiente.
         for field in self._entity["fields"]:
@@ -66,7 +70,6 @@ class EntityMenu:
             # entity["label"] es el tipo de entidad.
                 continue
             properties[name] = self._read_field(field)
-        properties["id"] = f"{self._entity['id_prefix']}{next_number}"
         if self._entity["label"] == "Asesor":
             properties["correo_electronico"] = (
                 f"{properties['nombre']}@Mendoza.mx"
@@ -110,6 +113,42 @@ class EntityMenu:
             records = self._operations.read(self._entity)
         if not records:
             print(f"No hay {self._entity['plural']} registradas.")
+            return
+        for record in records:
+            print(" | ".join(f"{key}: {value}" for key, value in record.items()))
+
+    def _search_clients(self):
+        search = input("Buscar por nombre, correo o teléfono (opcional): ").strip()
+        status = input(
+            f"Estado ({', '.join(CLIENT_STATUSES)}; enter para todos): "
+        ).strip()
+        if status and status not in CLIENT_STATUSES:
+            print("Estado inválido.")
+            return
+
+        due_only = input(
+            "¿Solo seguimientos vencidos o para hoy? (s/n): "
+        ).strip().lower()
+        if due_only not in {"s", "n"}:
+            print("Opción inválida.")
+            return
+
+        print("Ordenar por:\n1. Nombre\n2. Próximo seguimiento")
+        sort_choice = input("Opción: ").strip()
+        if sort_choice not in {"1", "2"}:
+            print("Opción inválida.")
+            return
+        sort_by = "name" if sort_choice == "1" else "follow_up"
+        records = self._operations.read(
+            self._entity,
+            actor_id=self._advisor_id,
+            search=search or None,
+            status=status or None,
+            follow_up_due=due_only == "s",
+            sort_by=sort_by,
+        )
+        if not records:
+            print("No se encontraron clientes con esos criterios.")
             return
         for record in records:
             print(" | ".join(f"{key}: {value}" for key, value in record.items()))
@@ -196,12 +235,22 @@ class EntityMenu:
 
     @staticmethod
     def _read_field(field):
-        while True:
-            value = input(f"{field['prompt']}: ").strip()
-            try:
-                return field["value_type"](value)
-            except ValueError:
-                print(f"'{value}' no es un valor válido para {field['prompt']}.")
+        value = input(f"{field['prompt']}: ").strip()
+        if value == "" and "default" in field:
+            return field["default"]
+        try:
+            parsed_value = field["value_type"](value)
+            if isinstance(parsed_value, float) and not math.isfinite(parsed_value):
+                raise ValueError
+            return parsed_value
+        except (ValueError, OverflowError) as error:
+            reason = {
+                int: "debe ser un número entero",
+                float: "debe ser un número finito",
+            }.get(field["value_type"], str(error))
+            raise ValueError(
+                f"El valor de {field['prompt']} no es válido: {reason}."
+            ) from error
 
 
 class RelationsMenu:
@@ -220,13 +269,13 @@ class RelationsMenu:
             if choice == "0":
                 return
             if choice == "1":
-                self._assign_property()
+                run_menu_action(self._assign_property)
             elif choice == "2":
-                self._set_distance()
+                run_menu_action(self._set_distance)
             elif choice == "3":
-                self._query_radius()
+                run_menu_action(self._query_radius)
             elif choice == "4":
-                self._find_shortest_path()
+                run_menu_action(self._find_shortest_path)
             else:
                 print("Opción inválida. Intente de nuevo.")
 

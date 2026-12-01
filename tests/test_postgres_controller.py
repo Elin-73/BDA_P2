@@ -63,12 +63,19 @@ class PostgresControllerTests(unittest.TestCase):
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS property_assignments" in q for q in statements))
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS property_distances" in q for q in statements))
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS client_interests" in q for q in statements))
+        self.assertTrue(any("ADD COLUMN IF NOT EXISTS nombre" in q for q in statements))
+        self.assertTrue(any("ADD COLUMN IF NOT EXISTS estado" in q for q in statements))
+        self.assertTrue(any("ADD COLUMN IF NOT EXISTS notas" in q for q in statements))
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS entity_id_counters" in q for q in statements))
+        self.assertTrue(any("UPDATE propiedades SET nombre = direccion" in q for q in statements))
+        self.assertTrue(any("ALTER COLUMN nombre SET NOT NULL" in q for q in statements))
 
     def test_create_parameterizes_property_values(self):
         connection = FakeConnection([([("p1",)], ["id"])])
         controller = PostgresController(connection)
         properties = {
             "id": "p1",
+            "nombre": "Casa Cedro",
             "direccion": "Calle 1''); DROP TABLE propiedades; --",
             "precio": 100.0,
             "habitaciones": 2,
@@ -80,7 +87,9 @@ class PostgresControllerTests(unittest.TestCase):
 
         query, parameters = connection.executed_queries[0]
         self.assertIn("INSERT INTO propiedades", query)
+        self.assertIn("nombre", query)
         self.assertNotIn(properties["direccion"], query)
+        self.assertIn(properties["nombre"], parameters)
         self.assertIn(properties["direccion"], parameters)
 
     def test_create_rejects_invalid_entity_and_fields_before_database_access(self):
@@ -132,16 +141,30 @@ class PostgresControllerTests(unittest.TestCase):
             )
         )
 
-    def test_client_read_is_scoped_to_creator_and_hides_internal_creator_id(self):
+    def test_client_read_is_scoped_to_creator_or_assignee_and_hides_creator_id(self):
         connection = FakeConnection(
             [
                 (
-                    [("c1", "Nora", "nora@example.mx", "555", "Luis (a2)")],
+                    [
+                        (
+                            "c1",
+                            "Nora",
+                            "nora@example.mx",
+                            "555",
+                            "Nuevo",
+                            "",
+                            None,
+                            "Luis (a2)",
+                        )
+                    ],
                     [
                         "id",
                         "nombre",
                         "correo_electronico",
                         "telefono",
+                        "estado",
+                        "notas",
+                        "proximo_seguimiento",
                         "asesor_responsable",
                     ],
                 )
@@ -160,13 +183,94 @@ class PostgresControllerTests(unittest.TestCase):
                     "nombre": "Nora",
                     "correo_electronico": "nora@example.mx",
                     "telefono": "555",
+                    "estado": "Nuevo",
+                    "notas": "",
+                    "proximo_seguimiento": None,
                     "asesor_responsable": "Luis (a2)",
                 }
             ],
         )
         query, parameters = connection.executed_queries[0]
-        self.assertIn("node.created_by = %s", query)
-        self.assertEqual(parameters, ("a1",))
+        self.assertIn("node.created_by = %s OR node.responsible_advisor_id = %s", query)
+        self.assertEqual(parameters, ("a1", "a1"))
+
+    def test_client_read_applies_search_pipeline_due_filter_and_sort(self):
+        connection = FakeConnection()
+
+        PostgresController(connection).read(
+            ENTITY_TYPES[1],
+            actor_id="a1",
+            search="Ana",
+            status="Nuevo",
+            follow_up_due=True,
+            sort_by="name",
+        )
+
+        query, parameters = connection.executed_queries[0]
+        self.assertIn("node.nombre ILIKE %s", query)
+        self.assertIn("node.estado = %s", query)
+        self.assertIn("node.proximo_seguimiento <= CURRENT_DATE", query)
+        self.assertIn("ORDER BY LOWER(node.nombre), node.id", query)
+        self.assertEqual(parameters, ("a1", "a1", "%Ana%", "%Ana%", "%Ana%", "Nuevo"))
+
+    def test_create_client_allocates_id_and_inserts_inside_write_transaction(self):
+        connection = FakeConnection(
+            [
+                ([(1,)], ["?"]),
+                ([("c2",)], ["id"]),
+            ]
+        )
+
+        created = PostgresController(connection).create(
+            ENTITY_TYPES[1],
+            {
+                "nombre": "Nora",
+                "correo_electronico": "nora@example.mx",
+                "telefono": "555",
+                "estado": "Nuevo",
+                "notas": "",
+                "proximo_seguimiento": None,
+            },
+            actor_id="boss",
+        )
+
+        self.assertTrue(created)
+        self.assertIn("INSERT INTO entity_id_counters", connection.executed_queries[0][0])
+        self.assertIn("INSERT INTO clientes", connection.executed_queries[1][0])
+        self.assertIn("proximo_seguimiento", connection.executed_queries[1][0])
+        self.assertEqual(connection.executed_queries[1][1][0], "c1")
+
+    def test_client_mutations_allow_creator_or_current_responsible_advisor(self):
+        connection = FakeConnection()
+        controller = PostgresController(connection)
+
+        controller.update(
+            ENTITY_TYPES[1],
+            "c1",
+            {"estado": "Contactado"},
+            actor_id="a1",
+        )
+        controller.delete(ENTITY_TYPES[1], "c1", actor_id="a1")
+        controller.assign_client_to_advisor("c1", "a2", "a1")
+
+        update_query, update_parameters = connection.executed_queries[0]
+        delete_query, delete_parameters = connection.executed_queries[1]
+        assign_query, assign_parameters = connection.executed_queries[2]
+        self.assertIn(
+            "node.created_by = %s OR node.responsible_advisor_id = %s",
+            update_query,
+        )
+        self.assertEqual(update_parameters, ["Contactado", "c1", "a1", "a1"])
+        self.assertIn(
+            "created_by = %s OR responsible_advisor_id = %s",
+            delete_query,
+        )
+        self.assertEqual(delete_parameters, ["c1", "a1", "a1"])
+        self.assertIn(
+            "client.created_by = %s OR client.responsible_advisor_id = %s",
+            assign_query,
+        )
+        self.assertEqual(assign_parameters, ["c1", "a2", "a1", "a1"])
 
     def test_distance_is_stored_in_canonical_order(self):
         connection = FakeConnection(

@@ -1,14 +1,30 @@
 import math
 import re
+import time
+import uuid
 from pathlib import Path
 
+from app_errors import RecoverableOperationError
 from controller_common import (
     CLIENT_BOSS_CREATOR,
     ENTITY_TYPES,
     find_shortest_path,
     validate_entity,
     validate_properties,
+    validate_client_query,
+    validate_updates,
 )
+
+try:
+    from gqlalchemy.exceptions import GQLAlchemyTransientError
+except ModuleNotFoundError as error:
+    if error.name != "gqlalchemy":
+        raise
+    _TRANSIENT_MEMGRAPH_ERRORS = ()
+else:
+    _TRANSIENT_MEMGRAPH_ERRORS = (GQLAlchemyTransientError,)
+
+_MAX_WRITE_ATTEMPTS = 8
 
 
 class MemgraphController:
@@ -24,12 +40,29 @@ class MemgraphController:
             if statement.strip()
         ]
         if not statements:
-            raise RuntimeError(f"No se encontraron consultas en {seed_path}.")
+            raise RecoverableOperationError(
+                f"No se encontraron consultas en {seed_path}."
+            )
         for statement in statements:
-            self._connection.execute(statement)
+            self._execute_write(statement, fetch=False)
 
     def drop_database(self):
         self._connection.drop_database()
+
+    def initialize_schema(self):
+        self._execute_write(
+            "MATCH (node:Propiedad) "
+            "WHERE node.nombre IS NULL "
+            "SET node.nombre = coalesce(node.direccion, node.id)",
+            fetch=False,
+        )
+        self._execute_write(
+            "MATCH (client:Cliente) "
+            "SET client.estado = coalesce(client.estado, $default_status), "
+            "client.notas = coalesce(client.notas, '')",
+            {"default_status": "Nuevo"},
+            fetch=False,
+        )
 
     def create(
         self,
@@ -39,7 +72,11 @@ class MemgraphController:
         actor_id=None,
         responsible_advisor_id=None,
     ):
-        self._validate_properties(entity, properties)
+        properties = dict(properties)
+        self._validate_properties(entity, properties, allow_missing_id=True)
+        generated_id = "id" not in properties
+        if generated_id and entity["label"] == "Asesor":
+            properties["id"] = f"a{uuid.uuid4().hex}"
         if entity["label"] == "Cliente":
             if not actor_id:
                 raise ValueError("Se requiere identificar quién creó el cliente.")
@@ -47,6 +84,14 @@ class MemgraphController:
                 responsible_advisor_id = actor_id
             query = "CREATE (node:Cliente) SET node += $properties, node.created_by = $actor_id "
             parameters = {"properties": properties, "actor_id": actor_id}
+            if generated_id:
+                query = (
+                    "CREATE (node:Cliente) "
+                    "SET node += $properties, "
+                    "node.id = $id_prefix + 'g' + toString(id(node)), "
+                    "node.created_by = $actor_id "
+                )
+                parameters["id_prefix"] = entity["id_prefix"]
             if responsible_advisor_id is not None:
                 query = (
                     "MATCH (advisor:Asesor {id: $responsible_advisor_id}) "
@@ -55,16 +100,16 @@ class MemgraphController:
                 )
                 parameters["responsible_advisor_id"] = responsible_advisor_id
             query += "RETURN node.id AS id"
-            return next(
-                iter(self._connection.execute_and_fetch(query, parameters)),
-                None,
-            ) is not None
+            return self._execute_write(query, parameters) is not None
         if entity["label"] == "Asesor":
             if self._advisor_default_password is None:
-                raise RuntimeError("Falta configurar la contraseña inicial de asesores.")
-            self._connection.execute(
+                raise RecoverableOperationError(
+                    "Falta configurar la contraseña inicial de asesores."
+                )
+            self._execute_write(
                 f"CREATE USER {self._format_username(properties['id'])} "
-                f"IDENTIFIED BY {self._format_password(self._advisor_default_password)}"
+                f"IDENTIFIED BY {self._format_password(self._advisor_default_password)}",
+                fetch=False,
             )
         if entity["label"] == "Propiedad" and advisor_id is not None:
             query = (
@@ -75,6 +120,13 @@ class MemgraphController:
                 "RETURN node.id AS id"
             )
             parameters = {"advisor_id": advisor_id, "properties": properties}
+            if generated_id:
+                query = query.replace(
+                    "SET node += $properties ",
+                    "SET node += $properties, "
+                    "node.id = $id_prefix + 'g' + toString(id(node)) ",
+                )
+                parameters["id_prefix"] = entity["id_prefix"]
         else:
             query = (
                 f"CREATE (node:{entity['label']}) "
@@ -82,12 +134,30 @@ class MemgraphController:
                 "RETURN node.id AS id"
             )
             parameters = {"properties": properties}
-        return next(
-            iter(
-                self._connection.execute_and_fetch(query, parameters)
-            ),
-            None,
-        ) is not None
+            if generated_id:
+                query = query.replace(
+                    "SET node += $properties ",
+                    "SET node += $properties, "
+                    "node.id = $id_prefix + 'g' + toString(id(node)) ",
+                )
+                parameters["id_prefix"] = entity["id_prefix"]
+        return self._execute_write(query, parameters) is not None
+
+    def _execute_write(self, query, parameters=None, fetch=True):
+        parameters = {} if parameters is None else parameters
+        for attempt in range(_MAX_WRITE_ATTEMPTS):
+            try:
+                if fetch:
+                    return next(
+                        iter(self._connection.execute_and_fetch(query, parameters)),
+                        None,
+                    )
+                self._connection.execute(query, parameters)
+                return None
+            except _TRANSIENT_MEMGRAPH_ERRORS:
+                if attempt + 1 == _MAX_WRITE_ATTEMPTS:
+                    raise
+                time.sleep(min(0.01 * (2**attempt), 0.2))
 
     def get_latest_id(self, entity):
         self._validate_entity(entity)
@@ -101,7 +171,16 @@ class MemgraphController:
                 suffixes.append(int(match.group(1)))
         return max(suffixes, default=None)
 
-    def read(self, entity, advisor_id=None, actor_id=None):
+    def read(
+        self,
+        entity,
+        advisor_id=None,
+        actor_id=None,
+        search=None,
+        status=None,
+        follow_up_due=False,
+        sort_by="id",
+    ):
         self._validate_entity(entity)
         if entity["label"] == "Propiedad" and advisor_id is not None:
             query = (
@@ -118,24 +197,57 @@ class MemgraphController:
         if entity["label"] == "Cliente":
             if not actor_id:
                 raise ValueError("Se requiere identificar quién consulta los clientes.")
+            validate_client_query(search, status, follow_up_due, sort_by)
             parameters = {}
-            owner_filter = ""
+            filters = []
             if actor_id != CLIENT_BOSS_CREATOR:
-                owner_filter = "WHERE node.created_by = $actor_id "
                 parameters["actor_id"] = actor_id
+                filters.append(
+                    "(node.created_by = $actor_id OR advisor.id = $actor_id)"
+                )
+            if search:
+                filters.append(
+                    "(toLower(node.nombre) CONTAINS toLower($search) "
+                    "OR toLower(node.correo_electronico) CONTAINS toLower($search) "
+                    "OR toLower(node.telefono) CONTAINS toLower($search))"
+                )
+                parameters["search"] = search
+            if status is not None:
+                filters.append("node.estado = $status")
+                parameters["status"] = status
+            if follow_up_due:
+                filters.append(
+                    "node.proximo_seguimiento IS NOT NULL "
+                    "AND node.proximo_seguimiento <= $today"
+                )
+                parameters["today"] = time.strftime("%Y-%m-%d")
+            order_by = {
+                "id": "node.id",
+                "name": "toLower(node.nombre), node.id",
+                "follow_up": (
+                    "node.proximo_seguimiento IS NULL, "
+                    "node.proximo_seguimiento, node.id"
+                ),
+            }[sort_by]
             query = (
                 "MATCH (node:Cliente) "
-                + owner_filter
-                + "OPTIONAL MATCH (advisor:Asesor)-[:RESPONSIBLE_FOR]->(node) "
+                "OPTIONAL MATCH (advisor:Asesor)-[:RESPONSIBLE_FOR]->(node) "
+            )
+            if filters:
+                query += "WHERE " + " AND ".join(filters) + " "
+            query += (
                 "RETURN properties(node) AS properties, "
                 "advisor.id AS advisor_id, advisor.nombre AS advisor_nombre "
-                "ORDER BY node.id"
+                f"ORDER BY {order_by}"
             )
             records = self._connection.execute_and_fetch(query, parameters)
             clients = []
             for record in records:
                 client = dict(record["properties"])
                 client.pop("created_by", None)
+                client.setdefault("estado", "Nuevo")
+                client.setdefault("notas", "")
+                client.setdefault("proximo_seguimiento", None)
                 advisor_id = record.get("advisor_id")
                 advisor_name = record.get("advisor_nombre")
                 client["asesor_responsable"] = (
@@ -169,21 +281,21 @@ class MemgraphController:
 
     def update(self, entity, identifier, updates, advisor_id=None, actor_id=None):
         self._validate_entity(entity)
-        allowed_fields = {
-            field["name"] for field in entity["fields"] if field["name"] != "id"
-        }
-        if not updates or not updates.keys() <= allowed_fields:
-            raise ValueError("Seleccione al menos un campo válido para actualizar.")
+        validate_updates(entity, updates)
 
         parameters = {"id": identifier, "updates": updates}
         if entity["label"] == "Cliente":
             if not actor_id:
                 raise ValueError("Se requiere identificar quién actualiza el cliente.")
-            query = f"MATCH (node:Cliente {{id: $id}}) "
-            if actor_id != CLIENT_BOSS_CREATOR:
-                query += "WHERE node.created_by = $actor_id "
-                parameters["actor_id"] = actor_id
-            query += "SET node += $updates RETURN properties(node) AS properties"
+            parameters["actor_id"] = actor_id
+            query = (
+                "MATCH (node:Cliente {id: $id}) "
+                "OPTIONAL MATCH (advisor:Asesor)-[:RESPONSIBLE_FOR]->(node) "
+                "WITH node, advisor "
+                "WHERE $actor_id = 'boss' OR node.created_by = $actor_id "
+                "OR advisor.id = $actor_id "
+                "SET node += $updates RETURN properties(node) AS properties"
+            )
         elif entity["label"] == "Propiedad" and advisor_id is not None:
             query = (
                 "MATCH (advisor:Asesor {id: $advisor_id})"
@@ -198,12 +310,7 @@ class MemgraphController:
                 "SET node += $updates "
                 "RETURN properties(node) AS properties"
             )
-        record = next(
-            iter(
-                self._connection.execute_and_fetch(query, parameters)
-            ),
-            None,
-        )
+        record = self._execute_write(query, parameters)
         return dict(record["properties"]) if record is not None else None
 
     def delete(self, entity, identifier, actor_id=None):
@@ -213,26 +320,38 @@ class MemgraphController:
             if entity["label"] == "Asesor"
             else None
         )
+        advisor_has_user = advisor_username is not None and any(
+            record["username"] == advisor_username
+            for record in self._connection.execute_and_fetch("SHOW USERS")
+        )
         query = f"MATCH (node:{entity['label']} {{id: $id}}) "
         parameters = {"id": identifier}
         if entity["label"] == "Cliente":
             if not actor_id:
                 raise ValueError("Se requiere identificar quién elimina el cliente.")
+            parameters["actor_id"] = actor_id
             if actor_id != CLIENT_BOSS_CREATOR:
                 query += "WHERE node.created_by = $actor_id "
-                parameters["actor_id"] = actor_id
         query += (
             "WITH collect(node) AS matches "
             "FOREACH (node IN matches | DETACH DELETE node) "
             "RETURN size(matches) AS deleted"
         )
-        record = next(
-            iter(self._connection.execute_and_fetch(query, parameters)),
-            None,
-        )
+        if entity["label"] == "Cliente":
+            query = (
+                "MATCH (node:Cliente {id: $id}) "
+                "OPTIONAL MATCH (advisor:Asesor)-[:RESPONSIBLE_FOR]->(node) "
+                "WITH node, collect(advisor.id) AS responsible_ids "
+                "WHERE $actor_id = 'boss' OR node.created_by = $actor_id "
+                "OR $actor_id IN responsible_ids "
+                "WITH collect(node) AS matches "
+                "FOREACH (node IN matches | DETACH DELETE node) "
+                "RETURN size(matches) AS deleted"
+            )
+        record = self._execute_write(query, parameters)
         deleted = record is not None and record["deleted"] > 0
-        if deleted and advisor_username is not None:
-            self._connection.execute(f"DROP USER {advisor_username}")
+        if deleted and advisor_has_user:
+            self._execute_write(f"DROP USER {advisor_username}", fetch=False)
         return deleted
 
     def assign_client_to_advisor(self, client_id, advisor_id, actor_id):
@@ -243,26 +362,31 @@ class MemgraphController:
             "MATCH (advisor:Asesor {id: $advisor_id}) "
         )
         parameters = {"client_id": client_id, "advisor_id": advisor_id}
+        query += (
+            "OPTIONAL MATCH (previous_advisor:Asesor)"
+            "-[previous:RESPONSIBLE_FOR]->(client) "
+            "WITH client, advisor, collect(previous) AS previous_relations, "
+            "collect(previous_advisor.id) AS previous_advisor_ids "
+        )
         if actor_id != CLIENT_BOSS_CREATOR:
-            query += "WHERE client.created_by = $actor_id "
+            query += (
+                "WHERE client.created_by = $actor_id "
+                "OR $actor_id IN previous_advisor_ids "
+            )
             parameters["actor_id"] = actor_id
         query += (
-            "OPTIONAL MATCH (:Asesor)-[previous:RESPONSIBLE_FOR]->(client) "
-            "WITH client, advisor, collect(previous) AS previous_relations "
             "FOREACH (previous IN previous_relations | DELETE previous) "
             "MERGE (advisor)-[:RESPONSIBLE_FOR]->(client) "
             "RETURN client.id AS id"
         )
-        record = next(
-            iter(self._connection.execute_and_fetch(query, parameters)),
-            None,
-        )
+        record = self._execute_write(query, parameters)
         return record is not None
 
     def change_advisor_password(self, identifier, new_password):
-        self._connection.execute(
+        self._execute_write(
             f"SET PASSWORD FOR {self._format_username(identifier)} "
-            f"TO {self._format_password(new_password)}"
+            f"TO {self._format_password(new_password)}",
+            fetch=False,
         )
 
     @staticmethod
@@ -294,13 +418,8 @@ class MemgraphController:
             "MERGE (advisor)-[:ASSIGNED_TO]->(property) "
             "RETURN property.id AS id"
         )
-        record = next(
-            iter(
-                self._connection.execute_and_fetch(
-                    query, {"property_id": property_id, "advisor_id": advisor_id}
-                )
-            ),
-            None,
+        record = self._execute_write(
+            query, {"property_id": property_id, "advisor_id": advisor_id}
         )
         return record is not None
 
@@ -318,18 +437,13 @@ class MemgraphController:
             "SET r.distance = $distance "
             "RETURN r.distance AS distance"
         )
-        record = next(
-            iter(
-                self._connection.execute_and_fetch(
-                    query,
-                    {
-                        "property1_id": property1_id,
-                        "property2_id": property2_id,
-                        "distance": distance,
-                    },
-                )
-            ),
-            None,
+        record = self._execute_write(
+            query,
+            {
+                "property1_id": property1_id,
+                "property2_id": property2_id,
+                "distance": distance,
+            },
         )
         return record is not None
 
@@ -338,7 +452,8 @@ class MemgraphController:
             "MATCH (p:Propiedad {id: $entity_id})"
             "-[r:DISTANCE_TO]-(other:Propiedad) "
             "WHERE r.distance <= $radius "
-            "RETURN other.id AS id, other.direccion AS direccion, "
+            "RETURN other.id AS id, other.nombre AS nombre, "
+            "other.direccion AS direccion, "
             "other.precio AS precio, other.habitaciones AS habitaciones, "
             "other.baños AS baños, other.metros_cuadrados AS metros_cuadrados"
         )
@@ -370,8 +485,8 @@ class MemgraphController:
         return find_shortest_path(start_id, end_id, edges)
 
     @staticmethod
-    def _validate_properties(entity, properties):
-        validate_properties(entity, properties)
+    def _validate_properties(entity, properties, allow_missing_id=False):
+        validate_properties(entity, properties, allow_missing_id)
 
     @staticmethod
     def _validate_entity(entity):

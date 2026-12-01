@@ -66,6 +66,7 @@ def main():
             encrypted=True,
         )
         operations = MemgraphController(connection, advisor_default_password)
+        operations.initialize_schema()
 
         def authenticate_advisor(identifier, password):
             try:

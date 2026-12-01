@@ -27,6 +27,7 @@ class MainConfigurationTests(unittest.TestCase):
         exceptions.GQLAlchemyWaitForConnectionError = type(
             "GQLAlchemyWaitForConnectionError", (Exception,), {}
         )
+        controller = Mock()
         menu = Mock()
 
         with (
@@ -38,6 +39,7 @@ class MainConfigurationTests(unittest.TestCase):
                 },
             ),
             patch.object(main, "load_dotenv"),
+            patch.object(main, "MemgraphController", return_value=controller),
             patch.object(main, "ConsoleMenu", menu),
             patch("builtins.input", return_value="1"),
             patch("builtins.print"),
@@ -51,6 +53,7 @@ class MainConfigurationTests(unittest.TestCase):
             "db-password",
             encrypted=True,
         )
+        controller.initialize_schema.assert_called_once_with()
         menu.assert_called_once()
         self.assertEqual(menu.call_args.kwargs["boss_password"], "boss-password")
         self.assertEqual(

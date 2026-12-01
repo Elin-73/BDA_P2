@@ -4,12 +4,15 @@ import math
 import re
 import secrets
 
+from app_errors import RecoverableOperationError
 from controller_common import (
     CLIENT_BOSS_CREATOR,
     ENTITY_TYPES,
     find_shortest_path,
+    validate_client_query,
     validate_entity,
     validate_properties,
+    validate_updates,
 )
 
 
@@ -40,6 +43,7 @@ class PostgresController:
             """
             CREATE TABLE IF NOT EXISTS propiedades (
                 id TEXT PRIMARY KEY,
+                nombre TEXT NOT NULL,
                 direccion TEXT NOT NULL,
                 precio DOUBLE PRECISION NOT NULL,
                 habitaciones INTEGER NOT NULL,
@@ -53,9 +57,22 @@ class PostgresController:
                 nombre TEXT NOT NULL,
                 correo_electronico TEXT NOT NULL,
                 telefono TEXT NOT NULL,
+                estado TEXT NOT NULL DEFAULT 'Nuevo'
+                    CHECK (estado IN (
+                        'Nuevo', 'Contactado', 'Calificado',
+                        'Visita programada', 'Negociación', 'Ganado', 'Perdido'
+                    )),
+                notas TEXT NOT NULL DEFAULT '',
+                proximo_seguimiento DATE,
                 created_by TEXT NOT NULL,
                 responsible_advisor_id TEXT REFERENCES asesores(id)
                     ON DELETE SET NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS entity_id_counters (
+                entity TEXT PRIMARY KEY,
+                last_value BIGINT NOT NULL CHECK (last_value >= 0)
             )
             """,
             """
@@ -88,6 +105,40 @@ class PostgresController:
             CREATE INDEX IF NOT EXISTS idx_clientes_created_by
             ON clientes(created_by)
             """,
+            """
+            ALTER TABLE clientes
+            ADD COLUMN IF NOT EXISTS estado TEXT NOT NULL DEFAULT 'Nuevo'
+                CHECK (estado IN (
+                    'Nuevo', 'Contactado', 'Calificado',
+                    'Visita programada', 'Negociación', 'Ganado', 'Perdido'
+                ))
+            """,
+            """
+            ALTER TABLE clientes
+            ADD COLUMN IF NOT EXISTS notas TEXT NOT NULL DEFAULT ''
+            """,
+            """
+            ALTER TABLE clientes
+            ADD COLUMN IF NOT EXISTS proximo_seguimiento DATE
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_clientes_responsible_advisor
+            ON clientes(responsible_advisor_id)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_clientes_estado_follow_up
+            ON clientes(estado, proximo_seguimiento)
+            """,
+            """
+            ALTER TABLE propiedades
+            ADD COLUMN IF NOT EXISTS nombre TEXT
+            """,
+            """
+            UPDATE propiedades SET nombre = direccion WHERE nombre IS NULL
+            """,
+            """
+            ALTER TABLE propiedades ALTER COLUMN nombre SET NOT NULL
+            """,
         )
         with self._connection:
             with self._connection.cursor() as cursor:
@@ -96,7 +147,9 @@ class PostgresController:
 
     def load_seed_data(self):
         if self._advisor_default_password is None:
-            raise RuntimeError("Falta configurar la contraseña inicial de asesores.")
+            raise RecoverableOperationError(
+                "Falta configurar la contraseña inicial de asesores."
+            )
         advisor_profiles = (
             ("a9001", "Ana", "Ana@Mendoza.mx", "5551009001"),
             ("a9002", "Luis", "Luis@Mendoza.mx", "5551009002"),
@@ -107,20 +160,20 @@ class PostgresController:
             for profile in advisor_profiles
         )
         properties = (
-            ("p9001", "Calle Cedro 101", 1850000.0, 3, 2, 120.0),
-            ("p9002", "Avenida Norte 220", 2350000.0, 4, 3, 165.0),
-            ("p9003", "Calle Palma 18", 980000.0, 2, 1, 78.0),
-            ("p9004", "Privada del Lago 12", 3100000.0, 4, 3, 210.0),
-            ("p9005", "Calle Naranjo 55", 1420000.0, 3, 2, 105.0),
-            ("p9006", "Boulevard Central 340", 2750000.0, 3, 2, 155.0),
+            ("p9001", "Casa Cedro", "Calle Cedro 101", 1850000.0, 3, 2, 120.0),
+            ("p9002", "Residencia Norte", "Avenida Norte 220", 2350000.0, 4, 3, 165.0),
+            ("p9003", "Departamento Palma", "Calle Palma 18", 980000.0, 2, 1, 78.0),
+            ("p9004", "Casa del Lago", "Privada del Lago 12", 3100000.0, 4, 3, 210.0),
+            ("p9005", "Casa Naranjo", "Calle Naranjo 55", 1420000.0, 3, 2, 105.0),
+            ("p9006", "Residencia Central", "Boulevard Central 340", 2750000.0, 3, 2, 155.0),
         )
         clients = (
-            ("c9001", "Sofia Luna", "sofia@example.mx", "5552009001", "a9001", "a9001"),
-            ("c9002", "Diego Cruz", "diego@example.mx", "5552009002", "a9001", "a9001"),
-            ("c9003", "Elena Paz", "elena@example.mx", "5552009003", "a9002", "a9002"),
-            ("c9004", "Pablo Rey", "pablo@example.mx", "5552009004", "a9002", "a9002"),
-            ("c9005", "Lucia Mar", "lucia@example.mx", "5552009005", "a9003", "a9003"),
-            ("c9006", "Tomas Rios", "tomas@example.mx", "5552009006", "a9003", "a9003"),
+            ("c9001", "Sofia Luna", "sofia@example.mx", "5552009001", "Nuevo", "Contacto inicial", None, "a9001", "a9001"),
+            ("c9002", "Diego Cruz", "diego@example.mx", "5552009002", "Contactado", "Interesado en propiedades al norte.", None, "a9001", "a9001"),
+            ("c9003", "Elena Paz", "elena@example.mx", "5552009003", "Visita programada", "Coordinar visita para esta semana.", None, "a9002", "a9002"),
+            ("c9004", "Pablo Rey", "pablo@example.mx", "5552009004", "Negociación", "Revisar propuesta.", None, "a9002", "a9002"),
+            ("c9005", "Lucia Mar", "lucia@example.mx", "5552009005", "Calificado", "Busca una casa con tres habitaciones.", None, "a9003", "a9003"),
+            ("c9006", "Tomas Rios", "tomas@example.mx", "5552009006", "Nuevo", "", None, "a9003", "a9003"),
         )
         assignments = (
             ("a9001", "p9001"),
@@ -161,9 +214,11 @@ class PostgresController:
                 cursor.executemany(
                     """
                     INSERT INTO propiedades
-                        (id, direccion, precio, habitaciones, "baños", metros_cuadrados)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                        (id, nombre, direccion, precio, habitaciones, "baños",
+                         metros_cuadrados)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
+                        nombre = EXCLUDED.nombre,
                         direccion = EXCLUDED.direccion,
                         precio = EXCLUDED.precio,
                         habitaciones = EXCLUDED.habitaciones,
@@ -175,13 +230,16 @@ class PostgresController:
                 cursor.executemany(
                     """
                     INSERT INTO clientes
-                        (id, nombre, correo_electronico, telefono, created_by,
-                         responsible_advisor_id)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                        (id, nombre, correo_electronico, telefono, estado, notas,
+                         proximo_seguimiento, created_by, responsible_advisor_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
                         nombre = EXCLUDED.nombre,
                         correo_electronico = EXCLUDED.correo_electronico,
                         telefono = EXCLUDED.telefono,
+                        estado = EXCLUDED.estado,
+                        notas = EXCLUDED.notas,
+                        proximo_seguimiento = EXCLUDED.proximo_seguimiento,
                         created_by = EXCLUDED.created_by,
                         responsible_advisor_id = EXCLUDED.responsible_advisor_id
                     """,
@@ -213,7 +271,8 @@ class PostgresController:
                         property_assignments,
                         clientes,
                         propiedades,
-                        asesores
+                        asesores,
+                        entity_id_counters
                     CASCADE
                     """
                 )
@@ -226,7 +285,8 @@ class PostgresController:
         actor_id=None,
         responsible_advisor_id=None,
     ):
-        self._validate_properties(entity, properties)
+        properties = dict(properties)
+        self._validate_properties(entity, properties, allow_missing_id=True)
         label = entity["label"]
         if label == "Cliente":
             if not actor_id:
@@ -234,7 +294,9 @@ class PostgresController:
             if actor_id != CLIENT_BOSS_CREATOR:
                 responsible_advisor_id = actor_id
         elif label == "Asesor" and self._advisor_default_password is None:
-            raise RuntimeError("Falta configurar la contraseña inicial de asesores.")
+            raise RecoverableOperationError(
+                "Falta configurar la contraseña inicial de asesores."
+            )
 
         with self._connection:
             with self._connection.cursor() as cursor:
@@ -252,6 +314,8 @@ class PostgresController:
                     if cursor.fetchone() is None:
                         return False
 
+                if "id" not in properties:
+                    properties["id"] = self._allocate_id(cursor, entity)
                 columns = [field["name"] for field in entity["fields"]]
                 values = [properties[column] for column in columns]
                 if label == "Cliente":
@@ -263,7 +327,7 @@ class PostgresController:
                 query = (
                     f"INSERT INTO {_ENTITY_TABLES[label]} "
                     f"({', '.join(self._quote(column) for column in columns)}) "
-                    f"VALUES ({', '.join(['%s'] * len(values))}) "
+                    f"VALUES ({', '.join(self._placeholder(column) for column in columns)}) "
                     f"RETURNING id"
                 )
                 cursor.execute(query, values)
@@ -277,6 +341,32 @@ class PostgresController:
                         (advisor_id, properties["id"]),
                     )
                 return created
+
+    @staticmethod
+    def _allocate_id(cursor, entity):
+        label = entity["label"]
+        table = _ENTITY_TABLES[label]
+        prefix = entity["id_prefix"]
+        cursor.execute(
+            f"""
+            INSERT INTO entity_id_counters AS counters (entity, last_value)
+            SELECT %s, COALESCE(MAX(substring(id from %s)::BIGINT), 0) + 1
+            FROM {table}
+            ON CONFLICT (entity) DO UPDATE
+            SET last_value = GREATEST(
+                counters.last_value + 1,
+                EXCLUDED.last_value
+            )
+            RETURNING last_value
+            """,
+            (label, f"^{prefix}([0-9]+)$"),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise RecoverableOperationError(
+                f"No se pudo reservar un ID para {entity['singular']}."
+            )
+        return f"{prefix}{row[0]}"
 
     def get_latest_id(self, entity):
         self._validate_entity(entity)
@@ -294,7 +384,16 @@ class PostgresController:
                 suffixes.append(int(match.group(1)))
         return max(suffixes, default=None)
 
-    def read(self, entity, advisor_id=None, actor_id=None):
+    def read(
+        self,
+        entity,
+        advisor_id=None,
+        actor_id=None,
+        search=None,
+        status=None,
+        follow_up_due=False,
+        sort_by="id",
+    ):
         self._validate_entity(entity)
         label = entity["label"]
         columns = [field["name"] for field in entity["fields"]]
@@ -308,9 +407,11 @@ class PostgresController:
                 " WHERE assignment.advisor_id = %s"
             )
             parameters = (advisor_id,)
+            query += " ORDER BY node.id"
         elif label == "Cliente":
             if not actor_id:
                 raise ValueError("Se requiere identificar quién consulta los clientes.")
+            validate_client_query(search, status, follow_up_due, sort_by)
             query = (
                 "SELECT "
                 + ", ".join(f"node.{self._quote(column)}" for column in columns)
@@ -320,10 +421,37 @@ class PostgresController:
                 "LEFT JOIN asesores AS advisor "
                 "ON advisor.id = node.responsible_advisor_id"
             )
+            filters = []
             if actor_id != CLIENT_BOSS_CREATOR:
-                query += " WHERE node.created_by = %s"
-                parameters = (actor_id,)
-        query += " ORDER BY node.id"
+                filters.append(
+                    "(node.created_by = %s OR node.responsible_advisor_id = %s)"
+                )
+                parameters = (actor_id, actor_id)
+            if search:
+                filters.append(
+                    "(node.nombre ILIKE %s OR node.correo_electronico ILIKE %s "
+                    "OR node.telefono ILIKE %s)"
+                )
+                pattern = f"%{search}%"
+                parameters += (pattern, pattern, pattern)
+            if status is not None:
+                filters.append("node.estado = %s")
+                parameters += (status,)
+            if follow_up_due:
+                filters.append(
+                    "node.proximo_seguimiento IS NOT NULL "
+                    "AND node.proximo_seguimiento <= CURRENT_DATE"
+                )
+            if filters:
+                query += " WHERE " + " AND ".join(filters)
+            order_by = {
+                "id": "node.id",
+                "name": "LOWER(node.nombre), node.id",
+                "follow_up": "node.proximo_seguimiento NULLS LAST, node.id",
+            }[sort_by]
+            query += " ORDER BY " + order_by
+        else:
+            query += " ORDER BY node.id"
         with self._connection:
             with self._connection.cursor() as cursor:
                 cursor.execute(query, parameters)
@@ -343,16 +471,17 @@ class PostgresController:
 
     def update(self, entity, identifier, updates, advisor_id=None, actor_id=None):
         self._validate_entity(entity)
-        allowed_fields = {
-            field["name"] for field in entity["fields"] if field["name"] != "id"
-        }
-        if not updates or not updates.keys() <= allowed_fields:
-            raise ValueError("Seleccione al menos un campo válido para actualizar.")
+        validate_updates(entity, updates)
 
         label = entity["label"]
         table = _ENTITY_TABLES[label]
         assignments = ", ".join(
-            f"{self._quote(column)} = %s" for column in updates
+            (
+                f"{self._quote(column)} = %s::DATE"
+                if column == "proximo_seguimiento"
+                else f"{self._quote(column)} = %s"
+            )
+            for column in updates
         )
         parameters = list(updates.values())
         query = f"UPDATE {table} AS node SET {assignments} WHERE node.id = %s"
@@ -361,8 +490,11 @@ class PostgresController:
             if not actor_id:
                 raise ValueError("Se requiere identificar quién actualiza el cliente.")
             if actor_id != CLIENT_BOSS_CREATOR:
-                query += " AND node.created_by = %s"
-                parameters.append(actor_id)
+                query += (
+                    " AND (node.created_by = %s "
+                    "OR node.responsible_advisor_id = %s)"
+                )
+                parameters.extend((actor_id, actor_id))
         elif label == "Propiedad" and advisor_id is not None:
             query += (
                 " AND EXISTS (SELECT 1 FROM property_assignments AS assignment"
@@ -388,8 +520,10 @@ class PostgresController:
             if not actor_id:
                 raise ValueError("Se requiere identificar quién elimina el cliente.")
             if actor_id != CLIENT_BOSS_CREATOR:
-                query += " AND created_by = %s"
-                parameters.append(actor_id)
+                query += (
+                    " AND (created_by = %s OR responsible_advisor_id = %s)"
+                )
+                parameters.extend((actor_id, actor_id))
         query += " RETURNING id"
         with self._connection:
             with self._connection.cursor() as cursor:
@@ -407,8 +541,11 @@ class PostgresController:
         )
         parameters = [client_id, advisor_id]
         if actor_id != CLIENT_BOSS_CREATOR:
-            query += " AND client.created_by = %s"
-            parameters.append(actor_id)
+            query += (
+                " AND (client.created_by = %s "
+                "OR client.responsible_advisor_id = %s)"
+            )
+            parameters.extend((actor_id, actor_id))
         query += " RETURNING client.id"
         with self._connection:
             with self._connection.cursor() as cursor:
@@ -437,7 +574,9 @@ class PostgresController:
                     (password_hash, identifier),
                 )
                 if cursor.fetchone() is None:
-                    raise RuntimeError(f"No se encontró asesor con ID {identifier}.")
+                    raise RecoverableOperationError(
+                        f"No se encontró asesor con ID {identifier}."
+                    )
 
     def assign_property_to_advisor(self, property_id, advisor_id):
         with self._connection:
@@ -522,8 +661,8 @@ class PostgresController:
         return find_shortest_path(start_id, end_id, edges)
 
     @staticmethod
-    def _validate_properties(entity, properties):
-        validate_properties(entity, properties)
+    def _validate_properties(entity, properties, allow_missing_id=False):
+        validate_properties(entity, properties, allow_missing_id)
 
     @staticmethod
     def _validate_entity(entity):
@@ -532,6 +671,10 @@ class PostgresController:
     @staticmethod
     def _quote(identifier):
         return '"' + identifier.replace('"', '""') + '"'
+
+    @staticmethod
+    def _placeholder(column):
+        return "%s::DATE" if column == "proximo_seguimiento" else "%s"
 
     @staticmethod
     def _row_as_dict(cursor, row):
