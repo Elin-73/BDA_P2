@@ -407,6 +407,87 @@ Para vaciar los datos, el jefe puede elegir `6. Vaciar todos los datos`. La
 operación conserva el esquema y requiere tres confirmaciones exactas: el destino
 configurado, `DROP` y `YES`.
 
+## Usuarios, roles y privilegios
+
+La aplicación distingue tres niveles de seguridad:
+
+- El jefe de la interfaz protege sus operaciones con `BOSS_PASSWORD`; esta
+  contraseña no es una contraseña de PostgreSQL ni de Memgraph.
+- Los asesores tienen perfiles propios y autenticación por contraseña. En
+  PostgreSQL se valida contra el hash PBKDF2 almacenado en `asesores`; en
+  Memgraph se valida contra la cuenta del usuario correspondiente.
+- La cadena de conexión de base de datos debe pertenecer a una cuenta técnica
+  limitada a la aplicación, no a una cuenta de mantenimiento o administración.
+
+Para PostgreSQL, ejecuta [postgres_roles.sql](sql/postgres_roles.sql) como
+administrador después de crear el esquema:
+
+```powershell
+psql "$env:POSTGRES_ADMIN_URL" -f sql/postgres_roles.sql
+```
+
+El script crea `bda_p2_app` y `bda_p2_readonly`, revoca privilegios públicos,
+otorga a la aplicación únicamente `SELECT`, `INSERT`, `UPDATE` y `DELETE` sobre
+las tablas del modelo y otorga solo `SELECT` al rol de lectura. No concede
+`CREATE`, `DROP`, `TRUNCATE`, altas de rol ni privilegios de administración.
+Reemplaza los valores de contraseña antes de ejecutarlo y usa la URL generada
+para `bda_p2_app` como `POSTGRES_URL`.
+
+Memgraph también debe usar una cuenta técnica separada para la aplicación y
+cuentas individuales para los asesores. [memgraph_roles.cypher](memgraph_roles.cypher)
+contiene el modelo reproducible de usuarios y roles. Ejecuta el bloque como
+administrador, reemplaza las contraseñas y limita los privilegios Enterprise a
+las operaciones del modelo; no uses la cuenta administrativa como
+`MEMGRAPH_USERNAME`. Las cuentas Memgraph de asesores se crean por el
+controlador al agregar un asesor.
+
+## Respaldos y restauración
+
+Los archivos de respaldo se escriben en `backups/`, excluido por `.gitignore`.
+No guardes respaldos con credenciales dentro del repositorio ni los compartas
+mediante canales no cifrados.
+
+### PostgreSQL
+
+Desde PowerShell, con `POSTGRES_URL` configurada y `pg_dump`/`pg_restore`
+disponibles:
+
+```powershell
+.\scripts\backup_postgres.ps1
+$backup = ".\backups\bda-p2-postgres-<fecha-hora>.backup"
+.\scripts\restore_postgres.ps1 -BackupFile $backup
+```
+
+El respaldo usa el formato personalizado de PostgreSQL, excluye metadatos de
+propietario y privilegios y puede restaurarse sobre otra instancia de la misma
+versión compatible. La restauración es destructiva: usa `--clean --if-exists`
+y pide confirmación antes de reemplazar tablas existentes. Realiza una prueba
+de restauración sobre una base temporal antes de producir un respaldo para
+recuperación real.
+
+Para servicios administrados, también habilita el respaldo automático
+administrado por el proveedor y verifica que se puede ejecutar una restauración
+de prueba. Mantén al menos una copia fuera de la región principal según la
+política de recuperación del proyecto.
+
+### Memgraph local con Docker
+
+Para una instalación local basada en volumen Docker:
+
+```powershell
+.\scripts\backup_memgraph.ps1 -VolumeName <nombre-del-volumen>
+.\scripts\restore_memgraph.ps1 `
+  -BackupFile ".\backups\bda-p2-memgraph-<fecha-hora>.tar.gz" `
+  -VolumeName <nombre-del-volumen>
+```
+
+Detén el contenedor Memgraph antes de restaurar para evitar que escriba sobre
+los datos reemplazados y reinícialo después. Confirma el destino y el nombre
+del volumen antes de continuar. Para Memgraph Cloud o un servicio remoto, usa
+el respaldo/snapshot del proveedor o una exportación administrada; no copies
+datos directos desde un volumen local si el volumen no pertenece a esa
+instancia.
+
 Para visualizar los nodos y relaciones en Memgraph Lab, ejecuta esta consulta
 (solo aplica al backend Memgraph):
 
